@@ -18,8 +18,62 @@ concurrency:
 # a tag is being published, so a poisoned cache cannot reach the release.
 #
 # The tests need OpenSSL 3: libssl.so.3 for the package and the `openssl` binary as the DTLS
-# client. The Ubuntu runners ship both. DTLS_PSK_REQUIRE_OPENSSL makes a missing one an error
-# here, where locally the tests that need it are skipped.
+# client. DTLS_PSK_REQUIRE_OPENSSL makes a missing one an error here, where locally the tests
+# that need it are skipped.
+#
+# The package hands OpenSSL its datagrams through a memory BIO and relies on how
+# DTLSv1_listen and the handshake behave, which is OpenSSL's business and can differ between
+# its release lines. So the tests run against several of them, on glibc and on musl:
+#
+#   job                      OpenSSL        Python     C library
+#   check, lowest-bounds     3.0.13         3.12-3.14  glibc   Ubuntu 24.04 (ubuntu-latest)
+#   openssl-3-0-ubuntu-22    3.0.2          3.12       glibc   Ubuntu 22.04
+#   alpine, Alpine 3.21      3.3.x          3.13       musl    python:3.13-alpine3.21
+#   alpine, Home Assistant   3.5.x          3.14       musl    Home Assistant's own base image
+#
+# The versions are what the images held when this was written (December 2026); each job
+# prints what it really tested and fails if that is not OpenSSL 3.
+#
+# Home Assistant's container image, which Home Assistant OS runs too, is built on
+# ghcr.io/home-assistant/base-python:3.14-alpine3.24-<version>:
+#   - https://github.com/home-assistant/core/blob/dev/.github/workflows/builder.yml
+#     (BASE_IMAGE_VERSION, "2026.10.3" at the time)
+#   - https://github.com/home-assistant/docker/blob/2026.10.3/Dockerfile (BUILD_FROM)
+#   - https://github.com/home-assistant/docker-base/tree/master/python/3.14
+# Alpine 3.24 packages OpenSSL 3.5 and Alpine 3.21 OpenSSL 3.3
+# (https://pkgs.alpinelinux.org/packages?name=openssl). When Home Assistant moves to another
+# base image, change the image of the alpine job to match: nothing updates it automatically.
+#
+# On Alpine nothing has to be compiled: cffi publishes musllinux wheels, and libssl.so.3 is
+# already in the image because Python itself links to it. Only the `openssl` command is added,
+# for the tests.
+
+env:
+  # Print the OpenSSL the tests are about to use, and refuse anything that is not OpenSSL 3.
+  CHECK_OPENSSL: |
+    import ctypes
+    import subprocess
+    import sys
+
+    import dtls_psk
+
+    dtls_psk.load_libssl()  # raises OpenSSLUnavailable if the package cannot use it
+    crypto = ctypes.CDLL("libcrypto.so.3")
+    crypto.OpenSSL_version.restype = ctypes.c_char_p
+    library = crypto.OpenSSL_version(0).decode()
+    command = subprocess.run(
+        ["openssl", "version"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    with open("/proc/self/maps") as maps:
+        loaded = sorted({line.split()[-1] for line in maps if "libssl" in line})
+    print("libssl loaded from:", ", ".join(loaded))
+    print("library:           ", library)
+    print("openssl command:   ", command)
+    print("python:            ", sys.version.replace("\n", " "))
+    if not library.startswith("OpenSSL 3."):
+        sys.exit("the library is not OpenSSL 3")
+    if not command.startswith("OpenSSL 3."):
+        sys.exit("the openssl command is not OpenSSL 3")
 
 jobs:
   check:
@@ -28,7 +82,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "3.13"]
+        python: ["3.12", "3.13", "3.14"]
     env:
       DTLS_PSK_REQUIRE_OPENSSL: "1"
     steps:
@@ -47,9 +101,62 @@ jobs:
       - name: mypy --strict
         run: uv run mypy
       - name: OpenSSL version
-        run: openssl version
+        run: uv run python -c "$CHECK_OPENSSL"
       - name: pytest
         run: uv run pytest
+
+  openssl-3-0-ubuntu-22:
+    name: Test on Ubuntu 22.04 (OpenSSL 3.0.2)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      DTLS_PSK_REQUIRE_OPENSSL: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - name: Sync
+        run: uv sync --locked --group dev --python 3.12
+      - name: OpenSSL version
+        run: uv run python -c "$CHECK_OPENSSL"
+      - name: pytest
+        run: uv run pytest
+
+  alpine:
+    name: Test on ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Alpine 3.21 (musl, OpenSSL 3.3, Python 3.13)
+            image: python:3.13-alpine3.21@sha256:e77011e08668411a8db356ec6bae7d39cdb0ff531db49bf1de9d5a64d8f75a6a
+          - name: Home Assistant's base image (Alpine 3.24, musl, OpenSSL 3.5, Python 3.14)
+            image: ghcr.io/home-assistant/base-python:3.14-alpine3.24-2026.10.3@sha256:9022b084ccaa3383cf171cf26a24ce277aeacbdf3e8c5022b6d89e0492a3a897
+    container:
+      image: ${{ matrix.image }}
+    env:
+      DTLS_PSK_REQUIRE_OPENSSL: "1"
+      # The image's own Python, as Home Assistant runs it, not one that uv downloads
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - name: Install the openssl command (the DTLS client in the tests)
+        run: apk add --no-cache openssl
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install uv
+        run: pip install --root-user-action=ignore uv==0.11.21
+      - name: Sync
+        run: uv sync --locked --group dev --python "$(command -v python3)"
+      - name: OpenSSL version
+        run: uv run --no-sync python -c "$CHECK_OPENSSL"
+      - name: pytest
+        run: uv run --no-sync pytest
 
   lowest-bounds:
     name: Test against the lowest declared versions (Python 3.12)
