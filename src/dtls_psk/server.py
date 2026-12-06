@@ -53,6 +53,11 @@ _MAX_RECORDS = 64
 _MIN_TICK = 0.01
 _MAX_TICK = 1.0
 
+# A handshake takes a few round trips. A client that passes the cookie
+# exchange and then stalls holds the server, so it gets this long at most
+# (less if read_timeout is shorter).
+_HANDSHAKE_TIMEOUT = 5.0
+
 # During a handshake, how often OpenSSL is asked whether a flight's timer has
 # run out and it has to be sent again.
 _HANDSHAKE_TICK = 0.2
@@ -61,6 +66,11 @@ _HANDSHAKE_TICK = 0.2
 # a warning. The thread is woken at once, so this only runs out when
 # something holds it: in practice a psk_callback that does not return.
 _STOP_WAIT = 5.0
+
+# A failed handshake is an expected event (wrong key, unknown identity, a
+# client that went away) and anyone can cause one: at most one WARNING per
+# interval, the rest at DEBUG.
+_HANDSHAKE_LOG_INTERVAL = 10.0
 
 # DTLSv1_listen failing this many times in a row is no longer one bad
 # ClientHello after another but a fault: let the serve loop deal with it.
@@ -267,7 +277,8 @@ class DTLSPSKServer:
         Its return value is ignored, so it must not be a coroutine function.
     read_timeout
         Seconds without a datagram after which a session is ended as
-        ``"idle"``; also the time allowed for a handshake to complete.
+        ``"idle"``. A handshake is given the same time to complete, but
+        never more than 5 seconds.
     poll_interval
         A tuning hint, in seconds, for how often the server looks at its
         state when nothing happens. An implementation may ignore it, any
@@ -321,6 +332,13 @@ class DTLSPSKServer:
 
         self._run: _Run | None = None
         self._thread: threading.Thread | None = None
+
+        # Thread side only. Why psk_callback's answer ended the handshake in
+        # progress, for the line that reports the failure.
+        self._psk_refusal: str | None = None
+        # Rate limit for that line
+        self._last_handshake_warning = -math.inf
+        self._handshake_failures_not_warned = 0
 
     async def async_start(self) -> None:
         """Bind the UDP port and start serving.
@@ -452,22 +470,56 @@ class DTLSPSKServer:
         self._loop.call_soon_threadsafe(callback, arg)
 
     def _psk_server_callback(self, _ssl: Any, identity: Any, psk: Any, max_psk_len: int) -> int:
-        """OpenSSL PSK callback — look up the key for a given identity."""
+        """OpenSSL PSK callback — look up the key for a given identity.
+
+        Returning 0 fails the handshake; _serve_client() reports it, with the
+        reason left in _psk_refusal.
+        """
         try:
-            identity_str = cast("bytes", ffi.string(identity)).decode()
+            try:
+                identity_str = cast("bytes", ffi.string(identity)).decode()
+            except UnicodeDecodeError:
+                # Refused rather than decoded loosely: two different byte
+                # strings must never look like the same identity
+                self._psk_refusal = "the PSK identity is not valid UTF-8"
+                return 0
             key = self._psk_callback(identity_str)
             if key is None:
-                _LOGGER.warning("PSK lookup failed for identity: %s…", identity_str[:6])
+                self._psk_refusal = f"unknown PSK identity {identity_str[:6]}…"
                 return 0
             if len(key) > max_psk_len:
-                _LOGGER.error("PSK too long (%d > %d)", len(key), max_psk_len)
+                self._psk_refusal = f"the PSK is too long ({len(key)} > {max_psk_len} bytes)"
                 return 0
             ffi.memmove(psk, key, len(key))
             _LOGGER.debug("PSK provided for identity: %s…", identity_str[:6])
             return len(key)
         except Exception:
+            # The application's callback failed: that one is unexpected
             _LOGGER.exception("Error in PSK callback")
+            self._psk_refusal = "psk_callback raised an exception"
             return 0
+
+    def _take_psk_refusal(self) -> str | None:
+        """Return and clear what the PSK callback left about the current handshake."""
+        refusal, self._psk_refusal = self._psk_refusal, None
+        return refusal
+
+    def _handshake_failed(self, peer: bytes, reason: str) -> None:
+        """Report a handshake that did not complete: one line, rate-limited."""
+        now = time.monotonic()
+        if now - self._last_handshake_warning < _HANDSHAKE_LOG_INTERVAL:
+            self._handshake_failures_not_warned += 1
+            _LOGGER.debug("DTLS handshake with %s failed: %s", _peer_text(peer), reason)
+            return
+        skipped = self._handshake_failures_not_warned
+        self._last_handshake_warning = now
+        self._handshake_failures_not_warned = 0
+        _LOGGER.warning(
+            "DTLS handshake with %s failed: %s%s",
+            _peer_text(peer),
+            reason,
+            f" ({skipped} more failed since the last warning)" if skipped else "",
+        )
 
     def _setup_ctx(self) -> tuple[Any, Any]:
         """Create and configure an SSL_CTX; return it with its PSK callback handle."""
@@ -645,7 +697,8 @@ class DTLSPSKServer:
         """Handshake with the client that passed the cookie exchange, then stream."""
         _LOGGER.debug("DTLS ClientHello from %s, performing handshake...", _peer_text(peer))
 
-        deadline = time.monotonic() + self._read_timeout
+        deadline = time.monotonic() + min(self._read_timeout, _HANDSHAKE_TIMEOUT)
+        self._take_psk_refusal()
         # DTLSv1_listen kept the ClientHello for the handshake to start from
         self._lib.BIO_ctrl(rbio, BIO_CTRL_RESET, 0, ffi.NULL)
         self._lib.ERR_clear_error()
@@ -655,9 +708,10 @@ class DTLSPSKServer:
                 break
             err = self._lib.SSL_get_error(ssl, ret)
             if err != SSL_ERROR_WANT_READ:
-                raise RuntimeError(
-                    f"SSL_do_handshake failed (ret={ret}, err={err}): {get_error_string()}"
-                )
+                # Unknown identity, no cipher in common...
+                detail = f"{get_error_string()} (ret={ret}, err={err})"
+                self._handshake_failed(peer, self._take_psk_refusal() or detail)
+                return
 
             # Wait for the client's next datagram
             data = None
@@ -669,14 +723,18 @@ class DTLSPSKServer:
                 if now >= deadline:
                     # DTLS drops a record that does not authenticate without a
                     # word, so a client with the wrong key ends up here too
-                    raise RuntimeError(f"DTLS handshake with {_peer_text(peer)} timed out")
+                    self._handshake_failed(
+                        peer, "no valid answer in time (a wrong key, or the client went away)"
+                    )
+                    return
                 if now >= next_turn:
                     # DTLSv1_handle_timeout(): send the last flight again if
                     # its timer has run out. It reads nothing.
                     next_turn = now + _HANDSHAKE_TICK
                     self._lib.ERR_clear_error()
                     if self._lib.SSL_ctrl(ssl, DTLS_CTRL_HANDLE_TIMEOUT, 0, ffi.NULL) < 0:
-                        raise RuntimeError(f"DTLSv1_handle_timeout failed: {get_error_string()}")
+                        self._handshake_failed(peer, f"gave up resending: {get_error_string()}")
+                        return
                 data = self._receive_from(run, peer, min(deadline, next_turn) - now)
             self._give(rbio, data)
 

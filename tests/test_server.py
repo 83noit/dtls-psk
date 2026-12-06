@@ -1219,8 +1219,135 @@ async def test_read_timeout_shorter_than_poll_interval_is_honoured():
         await server.async_stop()
 
 
+# --- a failed handshake is an expected event ---------------------------------
+
+
+def _client_with(port: int, key: str, identity: str | None, extra: list[str] | None = None):
+    args = ["openssl", "s_client", "-dtls", "-psk", key, "-connect", f"127.0.0.1:{port}", "-quiet"]
+    if identity is not None:
+        args += ["-psk_identity", identity]
+    return subprocess.Popen(
+        args + (extra or []),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
 def _warnings_and_errors(caplog) -> list[logging.LogRecord]:
     return [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+@requires_dtls_client
+class TestFailedHandshakes:
+    @pytest.fixture
+    async def server(self):
+        frames: list[bytes] = []
+        port = free_udp_port()
+        server = DTLSPSKServer(
+            "127.0.0.1",
+            port,
+            psk_callback=psk_callback,
+            frame_callback=frames.append,
+            read_timeout=0.5,  # also how long a handshake may take
+        )
+        await server.async_start()
+        try:
+            yield server, port, frames
+        finally:
+            await server.async_stop()
+
+    async def _fail(self, proc: subprocess.Popen, caplog) -> logging.LogRecord:
+        """Wait for the server to report the failed handshake; return that one record."""
+        try:
+            deadline = time.monotonic() + 5
+            while not _warnings_and_errors(caplog) and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+        finally:
+            _finish(proc)
+        await asyncio.sleep(0.1)
+        records = _warnings_and_errors(caplog)
+        assert len(records) == 1, [record.getMessage() for record in records]
+        record = records[0]
+        assert record.levelno == logging.WARNING
+        assert record.exc_info is None, "a traceback for an expected event"
+        assert record.getMessage().startswith("DTLS handshake with 127.0.0.1:")
+        return record
+
+    async def test_wrong_key_is_one_warning(self, server, caplog):
+        server, port, frames = server
+        record = await self._fail(_client_with(port, "00" * 16, TEST_PSK_IDENTITY), caplog)
+        assert "no valid answer in time" in record.getMessage()
+        assert frames == []
+        assert not server.in_session
+
+    async def test_unknown_identity_is_one_warning(self, server, caplog):
+        server, port, _frames = server
+        record = await self._fail(_client_with(port, TEST_PSK_KEY.hex(), "nobody-we-know"), caplog)
+        assert "unknown PSK identity nobody…" in record.getMessage()
+        assert "we-know" not in caplog.text  # identities are logged truncated
+
+    async def test_identity_that_is_not_utf8_is_refused_quietly(self, server, caplog, monkeypatch):
+        """OpenSSL hands the identity over as bytes; they need not be text."""
+        server, port, _frames = server
+        seen: list[str] = []
+        monkeypatch.setattr(server, "_psk_callback", lambda identity: seen.append(identity))
+        real_string = server_module.ffi.string
+
+        def identity_bytes(cdata, *args):
+            value = real_string(cdata, *args)
+            return b"\xff\xfe-not-text" if value == TEST_PSK_IDENTITY.encode() else value
+
+        monkeypatch.setattr(server_module.ffi, "string", identity_bytes)
+        record = await self._fail(_client_with(port, TEST_PSK_KEY.hex(), TEST_PSK_IDENTITY), caplog)
+        assert "not valid UTF-8" in record.getMessage()
+        assert seen == [], "psk_callback was asked about an identity that is not text"
+
+    async def test_cipher_mismatch_is_one_warning(self, server, caplog):
+        server, port, _frames = server
+        proc = _client_with(
+            port,
+            TEST_PSK_KEY.hex(),
+            TEST_PSK_IDENTITY,
+            ["-cipher", "PSK-AES256-CBC-SHA"],
+        )
+        record = await self._fail(proc, caplog)
+        assert "no shared cipher" in record.getMessage()
+
+    async def test_a_client_gets_in_after_a_failed_one(self, server, caplog):
+        server, port, _frames = server
+        await self._fail(_client_with(port, "00" * 16, TEST_PSK_IDENTITY), caplog)
+        got_frame = asyncio.Event()
+        server._frame_callback = lambda _f: got_frame.set()
+        proc = _client(port)
+        try:
+            await _send_until(proc, got_frame)
+        finally:
+            _finish(proc)
+
+    async def test_repeated_failures_are_rate_limited(self, server, caplog):
+        server, port, _frames = server
+        caplog.set_level(logging.DEBUG, logger="dtls_psk")
+        for _ in range(3):
+            proc = _client_with(port, TEST_PSK_KEY.hex(), "nobody-we-know")
+            try:
+                await asyncio.sleep(0.3)
+            finally:
+                _finish(proc)
+        failures = [r for r in caplog.records if "handshake with" in r.getMessage()]
+        assert len(failures) == 3
+        assert [r.levelno for r in failures] == [logging.WARNING, logging.DEBUG, logging.DEBUG]
+
+        # After the interval the next one is a warning again, and says what was skipped.
+        server._last_handshake_warning -= server_module._HANDSHAKE_LOG_INTERVAL
+        proc = _client_with(port, TEST_PSK_KEY.hex(), "nobody-we-know")
+        try:
+            await asyncio.sleep(0.3)
+        finally:
+            _finish(proc)
+        last = [r for r in caplog.records if "handshake with" in r.getMessage()][-1]
+        assert last.levelno == logging.WARNING
+        assert "2 more failed since the last warning" in last.getMessage()
 
 
 @requires_libssl
@@ -1267,6 +1394,80 @@ async def test_client_hellos_that_keep_failing_become_an_error(caplog, monkeypat
         assert any("keeps failing" in str(record.exc_info) for record in caplog.records)
     finally:
         probe.close()
+        await server.async_stop()
+
+
+# --- a handshake that stalls is given up -------------------------------------
+
+
+def test_handshake_cap_is_five_seconds() -> None:
+    assert server_module._HANDSHAKE_TIMEOUT == 5.0
+
+
+@requires_dtls_client
+async def test_stalled_handshake_is_given_up_at_the_cap(caplog, monkeypatch):
+    """A client that stops mid-handshake frees the server at the cap, not at read_timeout."""
+    monkeypatch.setattr(server_module, "_HANDSHAKE_TIMEOUT", 0.4)
+    got_frame = asyncio.Event()
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1",
+        port,
+        psk_callback=psk_callback,
+        frame_callback=lambda _f: got_frame.set(),
+        read_timeout=30.0,
+    )
+    await server.async_start()
+    stalled = await _stalled_client(port)
+    started = time.monotonic()
+    proc = None
+    try:
+        # While the stalled handshake is open, nobody else is answered.
+        probe = _raw_socket()
+        probe.settimeout(0.15)
+        try:
+            probe.sendto(_raw_client_hello(b"", 0), ("127.0.0.1", port))
+            with pytest.raises(TimeoutError):
+                await asyncio.to_thread(probe.recv, 4096)
+        finally:
+            probe.close()
+
+        # Then the server gives up on it and serves the next client.
+        deadline = started + 3
+        while "no valid answer in time" not in caplog.text and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert "no valid answer in time" in caplog.text
+        assert 0.3 < time.monotonic() - started < 1.5
+        assert not any(record.levelno >= logging.ERROR for record in caplog.records)
+
+        proc = _client(port)
+        await _send_until(proc, got_frame)
+        assert server.in_session
+    finally:
+        stalled.close()
+        if proc is not None:
+            _finish(proc)
+        await server.async_stop()
+
+
+@requires_libssl
+async def test_short_read_timeout_still_bounds_the_handshake(caplog):
+    """The cap is an upper bound: a shorter read_timeout applies as before."""
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1",
+        port,
+        psk_callback=psk_callback,
+        frame_callback=lambda _f: None,
+        read_timeout=0.3,
+    )
+    await server.async_start()
+    stalled = await _stalled_client(port)
+    try:
+        await asyncio.sleep(0.8)
+        assert "no valid answer in time" in caplog.text
+    finally:
+        stalled.close()
         await server.async_stop()
 
 
