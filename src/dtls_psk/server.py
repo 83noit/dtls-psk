@@ -378,7 +378,10 @@ class DTLSPSKServer:
         """Create the UDP socket and bind it; raise OSError if that fails."""
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            # No SO_REUSEADDR: UDP has no lingering state to bind over, and on
+            # Linux two UDP sockets that both set it can bind the same port,
+            # so a second server would start without error and one of the two
+            # would never see a datagram.
             sock.bind((self._host, self._port))
             # Non-blocking: the thread waits in select() with its own
             # deadlines and reads the datagrams itself.

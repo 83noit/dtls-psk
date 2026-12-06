@@ -664,6 +664,10 @@ async def test_slow_stop_releases_nothing_while_the_thread_runs(caplog, monkeypa
         assert run.ctx != _openssl.ffi.NULL, "SSL_CTX freed under a running thread"
         assert "did not exit in time" in caplog.text
         assert not server.in_session
+
+        # Until the thread lets go of the port, starting again fails cleanly.
+        with pytest.raises(OSError, match="in use"):
+            await server.async_start()
     finally:
         release.set()
         await asyncio.to_thread(thread.join, 5)
@@ -677,6 +681,87 @@ async def test_slow_stop_releases_nothing_while_the_thread_runs(caplog, monkeypa
     # And the server can be started again on the same port.
     await server.async_start()
     await server.async_stop()
+
+
+# --- the port is held exclusively --------------------------------------------
+
+
+@requires_libssl
+async def test_second_server_on_the_same_port_raises():
+    """Two servers cannot share a port: the second start fails instead of going deaf."""
+    port = free_udp_port()
+
+    def make() -> DTLSPSKServer:
+        return DTLSPSKServer(
+            "127.0.0.1",
+            port,
+            psk_callback=psk_callback,
+            frame_callback=lambda _f: None,
+            poll_interval=0.05,
+        )
+
+    first, second = make(), make()
+    await first.async_start()
+    try:
+        with pytest.raises(OSError, match="in use") as excinfo:
+            await second.async_start()
+        assert excinfo.value.errno == errno.EADDRINUSE
+    finally:
+        await first.async_stop()
+        await second.async_stop()
+
+
+@requires_libssl
+async def test_port_held_with_reuseaddr_still_raises():
+    """A holder that set SO_REUSEADDR does not let the server in either."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as holder:
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        holder.bind(("127.0.0.1", 0))
+        server = DTLSPSKServer(
+            "127.0.0.1",
+            holder.getsockname()[1],
+            psk_callback=psk_callback,
+            frame_callback=lambda _f: None,
+        )
+        with pytest.raises(OSError, match="in use"):
+            await server.async_start()
+
+
+@requires_libssl
+async def test_immediate_restart_on_the_same_port():
+    """Stop then start again at once, several times: UDP leaves nothing to wait out."""
+    server = DTLSPSKServer(
+        "127.0.0.1",
+        free_udp_port(),
+        psk_callback=psk_callback,
+        frame_callback=lambda _f: None,
+        poll_interval=0.05,
+    )
+    for _ in range(5):
+        await server.async_start()
+        await server.async_stop()
+
+
+@requires_dtls_client
+async def test_restarted_server_serves_a_client():
+    got_frame = asyncio.Event()
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1",
+        port,
+        psk_callback=psk_callback,
+        frame_callback=lambda _f: got_frame.set(),
+        poll_interval=0.05,
+    )
+    await server.async_start()
+    await server.async_stop()
+    await server.async_start()
+    proc = _client(port)
+    try:
+        await _send_until(proc, got_frame)
+    finally:
+        _finish(proc)
+        await server.async_stop()
 
 
 # --- datagrams from elsewhere must not hold or misdirect the server ---------
