@@ -26,9 +26,9 @@ concurrency:
 # its release lines. So the tests run against several of them, on glibc and on musl:
 #
 #   job                      OpenSSL        Python     C library
-#   check, lowest-bounds     3.0.13         3.12-3.14  glibc   Ubuntu 24.04 (ubuntu-latest)
+#   check, lowest-bounds     3.5.5          3.12-3.14  glibc   Ubuntu 26.04 (ubuntu-latest)
 #   openssl-3-0-ubuntu-22    3.0.2          3.12       glibc   Ubuntu 22.04
-#   alpine, Alpine 3.21      3.3.x          3.13       musl    python:3.13-alpine3.21
+#   alpine, Alpine 3.21      3.3.7          3.13       musl    python:3.13-alpine3.21
 #   alpine, Home Assistant   3.5.x          3.14       musl    Home Assistant's own base image
 #
 # The versions are what the images held when this was written (December 2026); each job
@@ -150,9 +150,19 @@ jobs:
         with:
           persist-credentials: false
       - name: Install uv
-        run: pip install --root-user-action=ignore uv==0.11.21
+        run: |
+          unset PIP_EXTRA_INDEX_URL  # from PyPI; see the Sync step
+          pip install --root-user-action=ignore uv==0.11.21
       - name: Sync
-        run: uv sync --locked --group dev --python "$(command -v python3)"
+        # Home Assistant's image sets UV_EXTRA_INDEX_URL and PIP_EXTRA_INDEX_URL to its own
+        # wheel index (ENV in home-assistant/docker-base, alpine/Dockerfile). uv looks a
+        # package up on an extra index first and stops at the first index that has it, and
+        # that index does not hold what the build of this package needs (hatchling's
+        # dependencies). Without the variables this job installs from PyPI, exactly the
+        # locked versions, like every other job.
+        run: |
+          unset UV_EXTRA_INDEX_URL PIP_EXTRA_INDEX_URL
+          uv sync --locked --group dev --python "$(command -v python3)"
       - name: OpenSSL version
         run: uv run --no-sync python -c "$CHECK_OPENSSL"
       - name: pytest
