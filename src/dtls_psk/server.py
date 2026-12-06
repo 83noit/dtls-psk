@@ -1,4 +1,4 @@
-"""Async DTLS-PSK server built on OpenSSL via cffi."""
+"""Asyncio-facing DTLS-PSK server built on OpenSSL via cffi."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from ._openssl import (
 
 _LOGGER = logging.getLogger(__name__)
 
-# Read buffer size — entertainment frames are small (<200 bytes)
+# Read buffer size: the largest application datagram delivered whole
 _READ_BUF_SIZE = 4096
 
 # Cookie secret for DTLSv1_listen DoS protection
@@ -55,43 +55,87 @@ def _cookie_verify(_ssl: Any, cookie: Any, cookie_len: int) -> int:
 
 
 class DTLSPSKServer:
-    """DTLS server using Pre-Shared Key authentication.
+    """DTLS 1.2 server that authenticates clients with a pre-shared key (PSK).
 
-    Runs the blocking DTLS accept/read loop in a background thread,
-    dispatches decrypted frames to an async callback via the event loop.
+    Listens on one UDP port, answers each ClientHello with a cookie exchange,
+    completes the handshake with the key ``psk_callback`` returns for the
+    client's PSK identity, and hands every decrypted application datagram to
+    ``frame_callback``.
+
+    Use it from asyncio: construct it anywhere, then ``await async_start()``
+    on the event loop that should receive the callbacks, and
+    ``await async_stop()`` on that loop when done. ``abort_session()`` and
+    ``in_session`` are meant for that loop too. Nothing here blocks the loop.
+
+    Arguments (everything after ``port`` is keyword-only):
+
+    host, port
+        IPv4 address and UDP port to bind.
+    psk_callback
+        ``psk_callback(identity) -> bytes | None``: the key for a PSK
+        identity, or ``None`` to refuse the client. It must be a plain
+        synchronous function, must return quickly (the handshake waits for
+        it) and must be safe to call from any thread: it is not guaranteed
+        to run on the event loop.
+    frame_callback
+        ``frame_callback(data)``: called with each decrypted datagram, in
+        order. Always called on the event loop that ran ``async_start()``.
+        Its return value is ignored, so it must not be a coroutine function.
+    read_timeout
+        Seconds without a datagram after which a session is ended as
+        ``"idle"``; also the time allowed for a handshake to complete.
+    poll_interval
+        A tuning hint, in seconds, for how often the server checks for
+        ``async_stop()`` and ``abort_session()``. An implementation may
+        ignore it; do not build timing guarantees on it.
+    cipher_list
+        OpenSSL cipher list offered to clients. The default allows only
+        ``PSK-AES128-GCM-SHA256``.
+    session_end_callback
+        ``session_end_callback(reason)``: called once after a session
+        (a completed handshake) ends, with ``"closed"`` (the client sent
+        close_notify), ``"idle"`` (nothing for ``read_timeout``),
+        ``"aborted"`` (``abort_session()``) or ``"error"`` (the connection
+        failed). Always called on the event loop that ran ``async_start()``.
+        Not called for a session cut short by ``async_stop()``.
+
+    The server currently serves one client at a time: while a session is
+    open, another client's handshake waits until that session ends. This is
+    how it works today, not a guarantee; do not rely on it for exclusion.
+
+    The constructor raises ``OpenSSLUnavailable`` if OpenSSL 3's libssl
+    cannot be loaded.
     """
 
     def __init__(
         self,
         host: str,
         port: int,
+        *,
         psk_callback: Callable[[str], bytes | None],
         frame_callback: Callable[[bytes], Any],
-        loop: asyncio.AbstractEventLoop | None = None,
         read_timeout: float = 10.0,
         poll_interval: float = 1.0,
         cipher_list: str = "PSK-AES128-GCM-SHA256",
         session_end_callback: Callable[[str], Any] | None = None,
     ) -> None:
-        """Raise OpenSSLUnavailable if libssl cannot be loaded."""
         self._lib = load_libssl()
         self._host = host
         self._port = port
         self._psk_callback = psk_callback
         self._frame_callback = frame_callback
-        self._loop = loop
+        # The loop that ran async_start(); every callback is delivered on it.
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._read_timeout = read_timeout
         # Socket receive timeout: how often blocking reads wake up to check
         # _running, so async_stop() returns promptly instead of waiting for
         # read_timeout.
         self._poll_interval = poll_interval
         self._cipher_list = cipher_list
-        # Called (on the loop) with the reason a streaming session ended:
-        # "closed" (client close_notify), "idle", "aborted", "error".
         self._session_end_callback = session_end_callback
-        # abort_session(): ends the current session at the next poll, so a
-        # stop / takeover on the REST side frees the server for a new client
-        # instead of leaving it in the old read loop until read_timeout.
+        # abort_session(): ends the current session at the next poll, so the
+        # server is free for a new client instead of staying in the old read
+        # loop until read_timeout.
         self._abort = threading.Event()
         self._in_session = False
 
@@ -103,13 +147,28 @@ class DTLSPSKServer:
         self._psk_cb_handle: Any = None
 
     async def async_start(self) -> None:
-        """Start the DTLS server in a background thread."""
+        """Bind the UDP port and start serving.
+
+        Callbacks are delivered on the event loop this runs on. Raises
+        ``OSError`` if the port cannot be bound (address in use, address not
+        on this host, no permission) and ``RuntimeError`` if OpenSSL rejects
+        the configuration (for example an unknown ``cipher_list``); the
+        server is then not running and ``async_start()`` may be tried again.
+        A no-op if the server is already running.
+        """
         if self._running:
             return
 
-        self._loop = self._loop or asyncio.get_running_loop()
+        self._loop = asyncio.get_running_loop()
+        sock = self._bind()
+        try:
+            self._setup_ctx()
+        except BaseException:
+            sock.close()
+            self._free_ctx()
+            raise
+        self._sock = sock
         self._running = True
-        self._setup_ctx()
 
         self._thread = threading.Thread(
             target=self._serve_loop,
@@ -120,21 +179,25 @@ class DTLSPSKServer:
         _LOGGER.info("DTLS-PSK server started on %s:%d", self._host, self._port)
 
     def abort_session(self) -> None:
-        """End the current streaming session, if any (thread-safe).
+        """End the current session promptly, if there is one.
 
-        Takes effect within ``poll_interval``. A no-op between sessions, so
-        it can never cut short the next client's session.
+        The session ends with reason ``"aborted"`` and the server goes back
+        to waiting for a client. A no-op between sessions, so it can never
+        cut short the next client's session. Call it from the event loop.
         """
         if self._in_session:
             self._abort.set()
 
     @property
     def in_session(self) -> bool:
-        """Whether a client is currently streaming."""
+        """Whether a client has completed a handshake and its session is open."""
         return self._in_session
 
     async def async_stop(self) -> None:
-        """Stop the server and clean up."""
+        """Stop serving, end any session and release the port.
+
+        Safe to call on a server that never started or failed to start.
+        """
         self._running = False
 
         # Unblock the listening socket
@@ -144,17 +207,47 @@ class DTLSPSKServer:
 
         if self._thread and self._thread.is_alive():
             # join() blocks — keep it off the event loop
-            loop = self._loop or asyncio.get_running_loop()
+            loop = asyncio.get_running_loop()
             await loop.run_in_executor(None, self._thread.join, self._poll_interval * 5)
             if self._thread.is_alive():
                 _LOGGER.warning("DTLS server thread did not exit in time")
 
+        self._free_ctx()
+        _LOGGER.info("DTLS-PSK server stopped")
+
+    def _bind(self) -> socket.socket:
+        """Create the UDP socket and bind it; raise OSError if that fails."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((self._host, self._port))
+            # SO_RCVTIMEO: wake blocking reads every poll_interval so the loop
+            # can notice async_stop(); idle sessions are ended after read_timeout
+            # (see _do_accept_and_stream) so a hard power-off can't wedge us.
+            secs = int(self._poll_interval)
+            usecs = int((self._poll_interval - secs) * 1_000_000)
+            sock.setsockopt(
+                socket.SOL_SOCKET,
+                socket.SO_RCVTIMEO,
+                struct.pack("ll", secs, usecs),
+            )
+        except BaseException:
+            sock.close()
+            raise
+        _LOGGER.debug("UDP socket bound to %s:%d", self._host, self._port)
+        return sock
+
+    def _free_ctx(self) -> None:
+        """Free the SSL_CTX, if any, and drop the PSK callback handle."""
         if self._ssl_ctx != ffi.NULL:
             self._lib.SSL_CTX_free(self._ssl_ctx)
             self._ssl_ctx = ffi.NULL
-
         self._psk_cb_handle = None
-        _LOGGER.info("DTLS-PSK server stopped")
+
+    def _call_on_loop(self, callback: Callable[[Any], Any], arg: Any) -> None:
+        """Schedule a user callback on the loop that ran async_start()."""
+        assert self._loop is not None, "serving before async_start()"
+        self._loop.call_soon_threadsafe(callback, arg)
 
     def _psk_server_callback(self, _ssl: Any, identity: Any, psk: Any, max_psk_len: int) -> int:
         """OpenSSL PSK callback — look up the key for a given identity."""
@@ -188,7 +281,7 @@ class DTLSPSKServer:
         )
         self._lib.SSL_CTX_set_psk_server_callback(self._ssl_ctx, self._psk_cb_handle)
 
-        # The suite Hue bridges use; don't depend on the host OpenSSL's defaults
+        # Pin the suites; don't depend on the host OpenSSL's defaults
         if self._lib.SSL_CTX_set_cipher_list(self._ssl_ctx, self._cipher_list.encode()) != 1:
             raise RuntimeError(f"SSL_CTX_set_cipher_list failed: {get_error_string()}")
 
@@ -198,25 +291,6 @@ class DTLSPSKServer:
 
     def _serve_loop(self) -> None:
         """Run the server loop (in the background thread)."""
-        try:
-            self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self._sock.bind((self._host, self._port))
-            # SO_RCVTIMEO: wake blocking reads every poll_interval so the loop
-            # can notice async_stop(); idle sessions are ended after read_timeout
-            # (see _do_accept_and_stream) so a hard power-off can't wedge us.
-            secs = int(self._poll_interval)
-            usecs = int((self._poll_interval - secs) * 1_000_000)
-            self._sock.setsockopt(
-                socket.SOL_SOCKET,
-                socket.SO_RCVTIMEO,
-                struct.pack("ll", secs, usecs),
-            )
-            _LOGGER.debug("UDP socket bound to %s:%d", self._host, self._port)
-        except OSError:
-            _LOGGER.exception("Failed to bind UDP socket")
-            return
-
         while self._running:
             try:
                 self._accept_and_stream()
@@ -299,10 +373,7 @@ class DTLSPSKServer:
             self._in_session = False
         _LOGGER.info("DTLS streaming session ended (%s)", reason)
         if self._running and self._session_end_callback is not None:
-            if self._loop:
-                self._loop.call_soon_threadsafe(self._session_end_callback, reason)
-            else:
-                self._session_end_callback(reason)
+            self._call_on_loop(self._session_end_callback, reason)
 
     def _read_frames(self, ssl: Any) -> str:
         """Read frames until the session ends; return why it ended."""
@@ -310,7 +381,7 @@ class DTLSPSKServer:
         last_frame = time.monotonic()
         while self._running:
             if self._abort.is_set():
-                _LOGGER.info("DTLS session ended by the bridge")
+                _LOGGER.info("DTLS session aborted")
                 return "aborted"
             ret = self._lib.SSL_read(ssl, buf, _READ_BUF_SIZE)
             if ret <= 0:
@@ -342,7 +413,4 @@ class DTLSPSKServer:
 
     def _dispatch_frame(self, frame: bytes) -> None:
         """Send a decrypted frame to the callback."""
-        if self._loop:
-            self._loop.call_soon_threadsafe(self._frame_callback, frame)
-        else:
-            self._frame_callback(frame)
+        self._call_on_loop(self._frame_callback, frame)

@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
+import inspect
+import socket
 import subprocess
+import threading
 import time
 
 import pytest
 
+import dtls_psk
 from conftest import free_udp_port, requires_dtls_client, requires_libssl
 from dtls_psk import DTLSPSKServer, _openssl
 
@@ -390,3 +395,204 @@ def test_libssl_missing_a_function_raises_openssl_unavailable(monkeypatch) -> No
     )
     with pytest.raises(_openssl.OpenSSLUnavailable, match="lacks SSL_set_mtu"):
         _openssl.load_libssl()
+
+
+# --- the public interface ---------------------------------------------------
+#
+# What callers may rely on, whatever runs underneath: these tests must keep
+# holding if the internals are replaced.
+
+
+def test_public_names() -> None:
+    """The package exports the server, its exception and the libssl check, nothing else."""
+    assert sorted(dtls_psk.__all__) == ["DTLSPSKServer", "OpenSSLUnavailable", "load_libssl"]
+    assert dtls_psk.OpenSSLUnavailable is _openssl.OpenSSLUnavailable
+    assert issubclass(dtls_psk.OpenSSLUnavailable, RuntimeError)
+    public = sorted(name for name in vars(DTLSPSKServer) if not name.startswith("_"))
+    assert public == ["abort_session", "async_start", "async_stop", "in_session"]
+
+
+def test_constructor_signature() -> None:
+    """Only host and port are positional; there is no loop parameter."""
+    params = inspect.signature(DTLSPSKServer).parameters
+    assert list(params) == [
+        "host",
+        "port",
+        "psk_callback",
+        "frame_callback",
+        "read_timeout",
+        "poll_interval",
+        "cipher_list",
+        "session_end_callback",
+    ]
+    for name, param in params.items():
+        expected = (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD
+            if name in ("host", "port")
+            else inspect.Parameter.KEYWORD_ONLY
+        )
+        assert param.kind is expected, name
+    assert params["cipher_list"].default == "PSK-AES128-GCM-SHA256"
+    assert params["session_end_callback"].default is None
+
+
+@requires_libssl
+def test_constructor_rejects_positional_callbacks_and_loop() -> None:
+    with pytest.raises(TypeError):
+        DTLSPSKServer("127.0.0.1", 0, psk_callback, lambda _f: None)  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        DTLSPSKServer(
+            "127.0.0.1",
+            0,
+            psk_callback=psk_callback,
+            frame_callback=lambda _f: None,
+            loop=None,  # type: ignore[call-arg]
+        )
+
+
+@requires_libssl
+class TestStartErrors:
+    """async_start() itself reports a port it cannot bind."""
+
+    async def test_port_in_use_raises_oserror(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as holder:
+            holder.bind(("127.0.0.1", 0))
+            port = holder.getsockname()[1]
+            server = DTLSPSKServer(
+                "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
+            )
+            with pytest.raises(OSError, match="in use") as excinfo:
+                await server.async_start()
+            assert excinfo.value.errno == errno.EADDRINUSE
+            assert not server.in_session
+            await server.async_stop()  # safe after a failed start
+
+        # The port is free again: the same server can now start.
+        await server.async_start()
+        await server.async_stop()
+
+    async def test_address_not_on_this_host_raises_oserror(self):
+        server = DTLSPSKServer(
+            "192.0.2.1",  # TEST-NET-1, never a local address
+            free_udp_port(),
+            psk_callback=psk_callback,
+            frame_callback=lambda _f: None,
+        )
+        with pytest.raises(OSError) as excinfo:  # noqa: PT011 - the errno is checked below
+            await server.async_start()
+        assert excinfo.value.errno == errno.EADDRNOTAVAIL
+        await server.async_stop()
+
+    async def test_bad_cipher_list_raises_and_releases_the_port(self):
+        port = free_udp_port()
+        server = DTLSPSKServer(
+            "127.0.0.1",
+            port,
+            psk_callback=psk_callback,
+            frame_callback=lambda _f: None,
+            cipher_list="NO-SUCH-CIPHER",
+        )
+        with pytest.raises(RuntimeError, match="SSL_CTX_set_cipher_list"):
+            await server.async_start()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(("127.0.0.1", port))  # not held by the failed server
+
+    async def test_start_twice_and_restart(self):
+        server = DTLSPSKServer(
+            "127.0.0.1",
+            free_udp_port(),
+            psk_callback=psk_callback,
+            frame_callback=lambda _f: None,
+            poll_interval=0.1,
+        )
+        await server.async_start()
+        await server.async_start()  # already running: a no-op
+        await server.async_stop()
+        await server.async_start()
+        await server.async_stop()
+        await server.async_stop()  # already stopped: a no-op
+
+    async def test_stop_without_start(self):
+        server = DTLSPSKServer(
+            "127.0.0.1", free_udp_port(), psk_callback=psk_callback, frame_callback=lambda _f: None
+        )
+        await server.async_stop()
+
+
+@requires_dtls_client
+class TestCallbackDelivery:
+    async def test_callbacks_run_on_the_loop_that_started_the_server(self):
+        """frame_callback and session_end_callback are called on the event loop."""
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.get_ident()
+        seen: list[tuple[str, asyncio.AbstractEventLoop | None, int]] = []
+        identities: list[str] = []
+        got_frame, ended = asyncio.Event(), asyncio.Event()
+
+        def where() -> tuple[asyncio.AbstractEventLoop | None, int]:
+            try:
+                running: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            return running, threading.get_ident()
+
+        def on_frame(_data: bytes) -> None:
+            seen.append(("frame", *where()))
+            got_frame.set()  # asyncio.Event is only safe on its loop
+
+        def on_end(reason: str) -> None:
+            seen.append((reason, *where()))
+            ended.set()
+
+        def lookup(identity: str) -> bytes | None:
+            # Synchronous, and possibly off the loop: touch nothing loop-bound here.
+            identities.append(identity)
+            return psk_callback(identity)
+
+        port = free_udp_port()
+        server = DTLSPSKServer(
+            "127.0.0.1",
+            port,
+            psk_callback=lookup,
+            frame_callback=on_frame,
+            poll_interval=0.1,
+            session_end_callback=on_end,
+        )
+        await server.async_start()
+        proc = _client(port)
+        try:
+            await _send_until(proc, got_frame)
+            server.abort_session()
+            await asyncio.wait_for(ended.wait(), 3)
+        finally:
+            _finish(proc)
+            await server.async_stop()
+
+        assert identities == [TEST_PSK_IDENTITY]
+        assert {kind for kind, _, _ in seen} == {"frame", "aborted"}
+        assert all(running is loop and thread == loop_thread for _, running, thread in seen)
+
+    async def test_stop_during_a_session_does_not_report_an_end(self):
+        """A session cut short by async_stop() gets no session_end_callback."""
+        ends: list[str] = []
+        got_frame = asyncio.Event()
+        port = free_udp_port()
+        server = DTLSPSKServer(
+            "127.0.0.1",
+            port,
+            psk_callback=psk_callback,
+            frame_callback=lambda _f: got_frame.set(),
+            poll_interval=0.1,
+            session_end_callback=ends.append,
+        )
+        await server.async_start()
+        proc = _client(port)
+        try:
+            await _send_until(proc, got_frame)
+            assert server.in_session
+        finally:
+            await server.async_stop()
+            _finish(proc)
+        await asyncio.sleep(0.1)  # let anything scheduled on the loop run
+        assert ends == []
+        assert not server.in_session
