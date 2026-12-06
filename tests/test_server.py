@@ -828,6 +828,48 @@ async def test_cookie_callbacks_see_the_client_address(monkeypatch):
     assert set(peers) == {expected}
 
 
+# --- the event loop goes away without async_stop() --------------------------
+
+
+@requires_dtls_client
+async def test_closed_loop_stops_delivery_with_one_log_line(caplog):
+    """A loop closed under a running server ends the run quietly: one line, not one per frame."""
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1",
+        port,
+        psk_callback=psk_callback,
+        frame_callback=lambda _f: None,
+        poll_interval=0.05,
+    )
+    await server.async_start()
+    run, thread = server._run, server._thread
+    assert run is not None
+    assert thread is not None
+
+    # Stand in for the application's loop having been closed.
+    gone = asyncio.new_event_loop()
+    gone.close()
+    server._loop = gone
+
+    proc = _client(port)
+    try:
+        deadline = time.monotonic() + 5
+        while thread.is_alive() and time.monotonic() < deadline:
+            proc.stdin.write(_FRAME)
+            proc.stdin.flush()
+            await asyncio.sleep(0.05)
+    finally:
+        _finish(proc)
+
+    assert not thread.is_alive(), "the server kept running without a loop to deliver to"
+    assert run.sock.fileno() == -1  # and it let go of the port
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum("event loop was closed" in message for message in messages) == 1
+    assert not any(record.levelname == "ERROR" for record in caplog.records)
+    await server.async_stop()
+
+
 # --- datagrams from elsewhere must not hold or misdirect the server ---------
 #
 # The port is open to anyone who can send to it. Nothing a stranger sends may
@@ -1471,6 +1513,84 @@ async def test_short_read_timeout_still_bounds_the_handshake(caplog):
         await server.async_stop()
 
 
+# --- a server object outlives its event loop ---------------------------------
+
+
+def _new_server(port: int, on_frame) -> DTLSPSKServer:
+    return DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=on_frame, read_timeout=30.0
+    )
+
+
+async def _serve_one_frame(server: DTLSPSKServer, port: int, frames: list[bytes]) -> None:
+    """Start the server on the running loop and check that it delivers a frame here."""
+    got_frame = asyncio.Event()
+    server._frame_callback = lambda data: (frames.append(data), got_frame.set())
+    await server.async_start()
+    proc = _client(port)
+    try:
+        await _send_until(proc, got_frame)
+    finally:
+        _finish(proc)
+        await server.async_stop()
+
+
+@requires_dtls_client
+def test_restart_on_a_new_loop_after_the_server_stopped_itself(caplog) -> None:
+    """The loop is closed without async_stop(), the server notices; a new loop can start it."""
+    port = free_udp_port()
+    frames: list[bytes] = []
+    server = _new_server(port, frames.append)
+
+    asyncio.run(server.async_start())  # the loop is closed with the server running
+    thread = server._thread
+    proc = _client(port)
+    try:
+        deadline = time.monotonic() + 5
+        while thread.is_alive() and time.monotonic() < deadline:
+            proc.stdin.write(_FRAME)
+            proc.stdin.flush()
+            time.sleep(0.05)
+    finally:
+        _finish(proc)
+    assert not thread.is_alive()
+    assert "event loop was closed" in caplog.text
+
+    asyncio.run(_serve_one_frame(server, port, frames))
+    assert frames
+    assert frames[0] == _FRAME
+    assert server._thread is not thread
+    assert not server._thread.is_alive()
+
+
+@requires_dtls_client
+def test_restart_on_a_new_loop_while_the_old_run_is_still_listening() -> None:
+    """Nothing has told the server its loop is gone yet: starting again still rebinds it."""
+    port = free_udp_port()
+    frames: list[bytes] = []
+    server = _new_server(port, frames.append)
+
+    asyncio.run(server.async_start())
+    thread = server._thread
+    assert thread.is_alive()
+
+    asyncio.run(_serve_one_frame(server, port, frames))
+    assert frames
+    assert not thread.is_alive()
+    assert server._thread is not thread
+
+
+@requires_libssl
+async def test_start_while_running_on_the_same_loop_is_still_a_no_op():
+    server = _new_server(free_udp_port(), lambda _f: None)
+    await server.async_start()
+    run, thread = server._run, server._thread
+    await server.async_start()
+    assert server._run is run
+    assert server._thread is thread
+    await server.async_stop()
+
+
 def _port_is_free(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         try:
@@ -1649,6 +1769,234 @@ async def test_stop_works_under_a_flood_while_listening(payload, caplog):
     finally:
         flood.kill()
         flood.wait(5)
+
+
+# --- start and stop do not cross ---------------------------------------------
+
+
+@requires_libssl
+async def test_stop_during_a_restart_leaves_the_server_stopped():
+    """async_stop() arriving while async_start() ends a leftover run is not undone by it."""
+    port = free_udp_port()
+    server = _new_server(port, lambda _f: None)
+    await server.async_start()
+    first_thread = server._thread
+
+    # As after an event loop closed without async_stop(): the next start restarts.
+    gone = asyncio.new_event_loop()
+    gone.close()
+    server._loop = gone
+
+    # Hold the restart at the point where it waits for the old run to end.
+    reached, release = asyncio.Event(), asyncio.Event()
+    real_end_run = server._end_run
+    held = False
+
+    async def end_run_held_once(run, thread) -> None:
+        nonlocal held
+        if not held:
+            held = True
+            run.stop.set()  # as the real one does first; then it waits for the thread
+            run.wake()
+            reached.set()
+            await release.wait()
+        await real_end_run(run, thread)
+
+    server._end_run = end_run_held_once
+    starting = asyncio.create_task(server.async_start())
+    await asyncio.wait_for(reached.wait(), 2)
+
+    await server.async_stop()  # finds no run of its own to stop
+    release.set()
+    await asyncio.wait_for(starting, 5)
+
+    assert server._run is None, "async_start() started a server after async_stop()"
+    assert not first_thread.is_alive()
+    assert server._thread is first_thread  # no new thread
+    assert _port_is_free(port)
+
+
+def _server_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name == "dtls-psk-server"]
+
+
+async def _hold_first_end_run(server: DTLSPSKServer) -> tuple[asyncio.Event, asyncio.Event]:
+    """Make the next _end_run() signal its run, then wait until released."""
+    reached, release = asyncio.Event(), asyncio.Event()
+    real_end_run = server._end_run
+    held = False
+
+    async def end_run_held_once(run, thread) -> None:
+        nonlocal held
+        if not held:
+            held = True
+            if run is not None:
+                run.stop.set()  # as the real one does first; then it waits for the thread
+                run.wake()
+            reached.set()
+            await release.wait()
+        await real_end_run(run, thread)
+
+    server._end_run = end_run_held_once
+    return reached, release
+
+
+async def _started_on_a_closed_loop(port: int) -> DTLSPSKServer:
+    """A running server whose event loop is gone, so that the next start restarts it."""
+    server = _new_server(port, lambda _f: None)
+    await server.async_start()
+    gone = asyncio.new_event_loop()
+    gone.close()
+    server._loop = gone
+    return server
+
+
+@requires_libssl
+async def test_second_start_during_a_restart_starts_the_server_once():
+    port = free_udp_port()
+    before = len(_server_threads())
+    server = await _started_on_a_closed_loop(port)
+    reached, release = await _hold_first_end_run(server)
+
+    first = asyncio.create_task(server.async_start())
+    await asyncio.wait_for(reached.wait(), 2)
+    second = asyncio.create_task(server.async_start())  # the later call: it decides
+    await asyncio.sleep(0.05)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(first, second), 5)
+
+    assert server._run is not None
+    assert server._thread.is_alive()
+    assert server._loop is asyncio.get_running_loop()
+    assert len(_server_threads()) == before + 1
+    await server.async_stop()
+    assert _port_is_free(port)
+
+
+@requires_libssl
+async def test_start_stop_start_ends_up_running():
+    """The last call decides: a start made after a stop, during a restart, is not lost."""
+    port = free_udp_port()
+    before = len(_server_threads())
+    server = await _started_on_a_closed_loop(port)
+    reached, release = await _hold_first_end_run(server)
+
+    first = asyncio.create_task(server.async_start())
+    await asyncio.wait_for(reached.wait(), 2)
+    stopping = asyncio.create_task(server.async_stop())
+    await asyncio.sleep(0.05)
+    last = asyncio.create_task(server.async_start())
+    await asyncio.sleep(0.05)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(first, stopping, last), 5)
+
+    assert server._run is not None, "the last call was async_start(), yet nothing runs"
+    assert server._thread.is_alive()
+    assert len(_server_threads()) == before + 1
+    await server.async_stop()
+    assert _port_is_free(port)
+
+
+@requires_libssl
+async def test_start_stop_start_stop_ends_up_stopped():
+    port = free_udp_port()
+    before = len(_server_threads())
+    server = await _started_on_a_closed_loop(port)
+    reached, release = await _hold_first_end_run(server)
+
+    first = asyncio.create_task(server.async_start())
+    await asyncio.wait_for(reached.wait(), 2)
+    calls = [asyncio.create_task(server.async_stop())]
+    await asyncio.sleep(0.02)
+    calls.append(asyncio.create_task(server.async_start()))
+    await asyncio.sleep(0.02)
+    calls.append(asyncio.create_task(server.async_stop()))
+    await asyncio.sleep(0.02)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(first, *calls), 5)
+
+    assert server._run is None
+    assert len(_server_threads()) == before
+    assert _port_is_free(port)
+
+
+@requires_libssl
+async def test_bind_failure_reaches_the_start_that_decides():
+    """When starts overlap, the one that ends up binding is the one that gets the error."""
+    port = free_udp_port()
+    server = await _started_on_a_closed_loop(port)
+    reached, release = await _hold_first_end_run(server)
+
+    def no_bind() -> socket.socket:
+        raise OSError(errno.EADDRINUSE, "Address already in use")
+
+    server._bind = no_bind
+    first = asyncio.create_task(server.async_start())
+    await asyncio.wait_for(reached.wait(), 2)
+    last = asyncio.create_task(server.async_start())
+    await asyncio.sleep(0.05)
+    release.set()
+    results = await asyncio.wait_for(asyncio.gather(first, last, return_exceptions=True), 5)
+
+    assert results[0] is None  # gave way to the later call
+    assert isinstance(results[1], OSError)
+    assert server._run is None
+    await server.async_stop()
+
+
+@requires_libssl
+async def test_stop_and_start_together_restart_the_server():
+    """A start issued while a stop still waits for the thread waits too, then binds."""
+    port = free_udp_port()
+    before = len(_server_threads())
+    server = _new_server(port, lambda _f: None)
+    for _ in range(20):
+        await server.async_start()
+        old_thread = server._thread
+        await asyncio.gather(server.async_stop(), server.async_start())
+        assert server._run is not None
+        assert server._thread is not old_thread
+        assert server._thread.is_alive()
+        assert not old_thread.is_alive()
+        await server.async_stop()
+    assert len(_server_threads()) == before
+    assert _port_is_free(port)
+
+
+@requires_libssl
+async def test_start_and_stop_together_leave_the_server_stopped():
+    port = free_udp_port()
+    before = len(_server_threads())
+    server = _new_server(port, lambda _f: None)
+    for _ in range(5):
+        await asyncio.gather(server.async_start(), server.async_stop())  # from stopped
+        assert server._run is None
+        await server.async_start()
+        await asyncio.gather(server.async_start(), server.async_stop())  # from running
+        assert server._run is None
+    assert len(_server_threads()) == before
+    assert _port_is_free(port)
+
+
+@requires_dtls_client
+def test_start_on_another_loop_moves_the_server_there() -> None:
+    """The first loop is still open, just not this one: callbacks must come to the new loop."""
+    port = free_udp_port()
+    frames: list[bytes] = []
+    server = _new_server(port, frames.append)
+
+    first_loop = asyncio.new_event_loop()
+    try:
+        first_loop.run_until_complete(server.async_start())
+        thread = server._thread
+        assert thread.is_alive()
+
+        asyncio.run(_serve_one_frame(server, port, frames))  # waits for a frame on its own loop
+        assert frames
+        assert not thread.is_alive()
+        assert server._thread is not thread
+    finally:
+        first_loop.close()
 
 
 def test_stop_wait_is_a_constant() -> None:

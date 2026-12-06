@@ -332,6 +332,10 @@ class DTLSPSKServer:
 
         self._run: _Run | None = None
         self._thread: threading.Thread | None = None
+        # async_start() and async_stop() calls, counted. Either may have to
+        # wait for an old thread to exit; a call that finds a later one has
+        # been made meanwhile leaves the field to it, so the last call decides.
+        self._calls = 0
 
         # Thread side only. Why psk_callback's answer ended the handshake in
         # progress, for the line that reports the failure.
@@ -349,12 +353,39 @@ class DTLSPSKServer:
         the configuration (for example an unknown ``cipher_list``); the
         server is then not running and ``async_start()`` may be tried again.
 
-        A no-op if the server is already running.
-        """
-        if self._run is not None:
-            return
+        A no-op if the server is already running on this event loop. If it
+        was started on another event loop and never stopped, it is stopped
+        and started again here, so that callbacks come to this loop.
 
-        self._loop = asyncio.get_running_loop()
+        If an earlier ``async_stop()`` or ``async_start()`` is still waiting
+        for the server to stop, this waits for it too before it binds. When
+        calls overlap like that, the last one made decides: an earlier
+        ``async_start()`` returns without starting anything, and without an
+        error, once a later call has taken over.
+        """
+        loop = asyncio.get_running_loop()
+        self._calls += 1
+        call = self._calls
+        run, thread = self._run, self._thread
+        if run is not None:
+            serving = thread is not None and thread.is_alive() and not run.stop.is_set()
+            if serving and self._loop is loop:
+                return
+            # Left over from another event loop (closed without async_stop(),
+            # or just not this one), or the server stopped by itself. End
+            # that run and start afresh here.
+            self._run = None
+        if run is not None or (thread is not None and thread.is_alive()):
+            # The old thread still holds the port: the leftover run above, or
+            # one that an async_stop() or another async_start() is waiting
+            # for right now. Wait for it as well.
+            await self._end_run(run, thread)
+            if self._calls != call:
+                # A later async_stop() or async_start() was made meanwhile:
+                # it decides whether the server runs.
+                return
+
+        self._loop = loop
         sock = self._bind()
         try:
             ctx, psk_cb_handle = self._setup_ctx()
@@ -412,6 +443,7 @@ class DTLSPSKServer:
         is then released as soon as serving does stop, and until then an
         ``async_start()`` on the same port raises ``OSError``.
         """
+        self._calls += 1
         run, thread = self._run, self._thread
         self._run = None
         await self._end_run(run, thread)
@@ -464,10 +496,26 @@ class DTLSPSKServer:
         with contextlib.suppress(OSError):
             run.sock.close()
 
-    def _call_on_loop(self, callback: Callable[[Any], Any], arg: Any) -> None:
-        """Schedule a user callback on the loop that ran async_start()."""
-        assert self._loop is not None, "serving before async_start()"
-        self._loop.call_soon_threadsafe(callback, arg)
+    def _call_on_loop(self, run: _Run, callback: Callable[[Any], Any], arg: Any) -> None:
+        """Schedule a user callback on the loop that ran async_start().
+
+        If that loop has been closed without async_stop(), there is nobody
+        left to deliver to: say so once and end the run.
+        """
+        loop = self._loop
+        assert loop is not None, "serving before async_start()"
+        try:
+            loop.call_soon_threadsafe(callback, arg)
+        except RuntimeError:
+            if not loop.is_closed():
+                raise
+            if not run.stop.is_set():
+                run.stop.set()
+                _LOGGER.warning(
+                    "The event loop was closed while the DTLS server was running; "
+                    "stopping the server on port %d",
+                    self._port,
+                )
 
     def _psk_server_callback(self, _ssl: Any, identity: Any, psk: Any, max_psk_len: int) -> int:
         """OpenSSL PSK callback — look up the key for a given identity.
@@ -747,7 +795,7 @@ class DTLSPSKServer:
             run.in_session = False
         _LOGGER.info("DTLS streaming session ended (%s)", reason)
         if not run.stop.is_set() and self._session_end_callback is not None:
-            self._call_on_loop(self._session_end_callback, reason)
+            self._call_on_loop(run, self._session_end_callback, reason)
 
     def _read_frames(self, run: _Run, ssl: Any, rbio: Any, peer: bytes) -> str:
         """Read frames until the session ends; return why it ended."""
@@ -761,7 +809,7 @@ class DTLSPSKServer:
                 ret = self._lib.SSL_read(ssl, buf, _READ_BUF_SIZE)
                 if ret > 0:
                     last_frame = time.monotonic()
-                    self._call_on_loop(self._frame_callback, bytes(ffi.buffer(buf, ret)))
+                    self._call_on_loop(run, self._frame_callback, bytes(ffi.buffer(buf, ret)))
                     self._lib.ERR_clear_error()
                     continue
                 err = self._lib.SSL_get_error(ssl, ret)
