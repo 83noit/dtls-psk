@@ -81,6 +81,7 @@ ignore = [
 "tests/**" = [
     "D", "ANN", "SLF001", "PLR2004", "ARG001", "ARG005", "PT018",
     "ASYNC109", "ASYNC220", "ASYNC251",  # the DTLS client is a blocking `openssl s_client` child
+    "ASYNC110",  # polling what another thread does, with a deadline
 ]
 
 [tool.ruff.lint.pydocstyle]

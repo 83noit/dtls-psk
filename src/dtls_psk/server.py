@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import hmac
 import logging
+import math
 import os
+import selectors
 import socket
 import struct
 import threading
@@ -15,7 +17,11 @@ from collections.abc import Callable
 from typing import Any, cast
 
 from ._openssl import (
+    BIO_C_SET_BUF_MEM_EOF_RETURN,
+    BIO_CTRL_DGRAM_SET_PEER,
+    BIO_CTRL_RESET,
     BIO_NOCLOSE,
+    DTLS_CTRL_HANDLE_TIMEOUT,
     SSL_ERROR_SYSCALL,
     SSL_ERROR_WANT_READ,
     SSL_ERROR_ZERO_RETURN,
@@ -29,8 +35,65 @@ _LOGGER = logging.getLogger(__name__)
 # Read buffer size: the largest application datagram delivered whole
 _READ_BUF_SIZE = 4096
 
+# How much of a datagram is taken off the socket; the rest is cut off, as it is
+# for any reader with a buffer this size. It is what DTLSv1_listen reads in one
+# go, SSL3_RT_MAX_PLAIN_LENGTH + DTLS1_RT_HEADER_LENGTH (openssl/ssl3.h,
+# openssl/dtls1.h), and no more than OpenSSL's record layer reads in one go.
+# It matters because OpenSSL gets the datagram through a memory BIO, which is
+# a byte stream: what one read did not take would still be there for the
+# next, and be handled as if it were another datagram.
+_MAX_DATAGRAM = 16384 + 13
+
+# Records read from one datagram before the thread looks at its flags again
+_MAX_RECORDS = 64
+
+# The serve thread sleeps in select() until a datagram, a wake-up from the
+# event loop side or its next deadline. The tick is only the longest it sleeps
+# when none of those comes: a safety net, taken from the poll_interval hint.
+_MIN_TICK = 0.01
+_MAX_TICK = 1.0
+
+# During a handshake, how often OpenSSL is asked whether a flight's timer has
+# run out and it has to be sent again.
+_HANDSHAKE_TICK = 0.2
+
+# How long async_stop() waits for the thread to exit before it gives up with
+# a warning. The thread is woken at once, so this only runs out when
+# something holds it: in practice a psk_callback that does not return.
+_STOP_WAIT = 5.0
+
+# DTLSv1_listen failing this many times in a row is no longer one bad
+# ClientHello after another but a fault: let the serve loop deal with it.
+_MAX_LISTEN_FAILURES = 50
+
 # Cookie secret for DTLSv1_listen DoS protection
 _cookie_secret = os.urandom(32)
+
+
+def _peer_bytes(address: tuple[str, int]) -> bytes:
+    """Return a socket address as raw address, then port, in network byte order (6 bytes)."""
+    return socket.inet_aton(address[0]) + struct.pack("!H", address[1])
+
+
+def _peer_text(peer: bytes) -> str:
+    """Format a peer (see _peer_bytes) for a log line."""
+    if len(peer) == 6:
+        return f"{socket.inet_ntoa(peer[:4])}:{struct.unpack('!H', peer[4:])[0]}"
+    return peer.hex()
+
+
+def _tick_from(poll_interval: float) -> float:
+    """Turn the poll_interval hint into the thread's longest sleep.
+
+    Any value is accepted: stopping and aborting do not depend on it.
+    """
+    try:
+        value = float(poll_interval)
+    except (TypeError, ValueError):
+        return _MAX_TICK
+    if math.isnan(value):
+        return _MAX_TICK
+    return min(max(value, _MIN_TICK), _MAX_TICK)
 
 
 # Module-level cookie callbacks — these don't need instance context.
@@ -52,6 +115,83 @@ def _cookie_verify(_ssl: Any, cookie: Any, cookie_len: int) -> int:
         return 0
     received = ffi.buffer(cookie, cookie_len)[:]
     return 1 if hmac.compare_digest(received, tag) else 0
+
+
+class _Run:
+    """What the serve thread owns from one async_start() to the matching stop.
+
+    The thread is the only user of the socket and the SSL_CTX once it has
+    started, and it alone releases them, when it exits. The event loop side
+    only sets the flags and wakes the thread. So nothing is ever closed or
+    freed under a thread that is still running, however slowly it stops.
+    """
+
+    def __init__(self, sock: socket.socket, ctx: Any, psk_cb_handle: Any) -> None:
+        self.sock = sock
+        self.ctx = ctx
+        # The cffi callback must stay referenced for as long as the SSL_CTX lives
+        self.psk_cb_handle = psk_cb_handle
+        # Set by async_stop(): leave now
+        self.stop = threading.Event()
+        # Set by abort_session(): end the current session now, so the server
+        # is free for a new client instead of staying with the old one until
+        # read_timeout.
+        self.abort = threading.Event()
+        self.in_session = False
+
+        # The thread sleeps in select() on the UDP socket and on one end of a
+        # socket pair; a byte written to the other end wakes it at once.
+        self._wake_lock = threading.Lock()
+        self._wake_recv: socket.socket | None = None
+        self._wake_send: socket.socket | None = None
+        self.selector: selectors.BaseSelector | None = None
+        try:
+            self._wake_recv, self._wake_send = socket.socketpair()
+            self._wake_recv.setblocking(False)
+            self._wake_send.setblocking(False)
+            self.selector = selectors.DefaultSelector()
+            self.selector.register(sock, selectors.EVENT_READ)
+            self.selector.register(self._wake_recv, selectors.EVENT_READ)
+        except BaseException:
+            self.close_waiting()
+            raise
+
+    def wake(self) -> None:
+        """Make the thread look at its flags now (callable from any thread)."""
+        # The lock keeps this from writing to a descriptor the thread is
+        # closing, which the process could already have reused.
+        with self._wake_lock:
+            if self._wake_send is not None:
+                # A full buffer means a wake-up is already pending
+                with contextlib.suppress(OSError):
+                    self._wake_send.send(b"\0")
+
+    def wait(self, timeout: float) -> bool:
+        """Sleep until the UDP socket is readable, a wake-up or the timeout.
+
+        Return whether the UDP socket is readable. Thread side only.
+        """
+        assert self.selector is not None, "waiting on a released run"
+        readable = False
+        for key, _events in self.selector.select(max(timeout, 0.0)):
+            if key.fileobj is self.sock:
+                readable = True
+            elif self._wake_recv is not None:
+                with contextlib.suppress(OSError):
+                    self._wake_recv.recv(64)
+        return readable
+
+    def close_waiting(self) -> None:
+        """Close the selector and the wake-up pair (by whoever owns the run)."""
+        if self.selector is not None:
+            self.selector.close()
+            self.selector = None
+        with self._wake_lock:
+            for end in (self._wake_recv, self._wake_send):
+                if end is not None:
+                    with contextlib.suppress(OSError):
+                        end.close()
+            self._wake_recv = self._wake_send = None
 
 
 class DTLSPSKServer:
@@ -85,9 +225,10 @@ class DTLSPSKServer:
         Seconds without a datagram after which a session is ended as
         ``"idle"``; also the time allowed for a handshake to complete.
     poll_interval
-        A tuning hint, in seconds, for how often the server checks for
-        ``async_stop()`` and ``abort_session()``. An implementation may
-        ignore it; do not build timing guarantees on it.
+        A tuning hint, in seconds, for how often the server looks at its
+        state when nothing happens. An implementation may ignore it, any
+        value is accepted, and no timing depends on it: ``async_stop()`` and
+        ``abort_session()`` do not wait for a timeout.
     cipher_list
         OpenSSL cipher list offered to clients. The default allows only
         ``PSK-AES128-GCM-SHA256``.
@@ -99,9 +240,11 @@ class DTLSPSKServer:
         failed). Always called on the event loop that ran ``async_start()``.
         Not called for a session cut short by ``async_stop()``.
 
-    The server currently serves one client at a time: while a session is
-    open, another client's handshake waits until that session ends. This is
-    how it works today, not a guarantee; do not rely on it for exclusion.
+    The server currently serves one client at a time: from the moment a
+    client has passed the cookie exchange until its session ends, datagrams
+    from any other address are dropped, so another client has to retry once
+    the server is free. This is how it works today, not a guarantee; do not
+    rely on it for exclusion.
 
     The constructor raises ``OpenSSLUnavailable`` if OpenSSL 3's libssl
     cannot be loaded.
@@ -127,24 +270,13 @@ class DTLSPSKServer:
         # The loop that ran async_start(); every callback is delivered on it.
         self._loop: asyncio.AbstractEventLoop | None = None
         self._read_timeout = read_timeout
-        # Socket receive timeout: how often blocking reads wake up to check
-        # _running, so async_stop() returns promptly instead of waiting for
-        # read_timeout.
-        self._poll_interval = poll_interval
+        # Only a hint: the longest the thread sleeps when nothing happens
+        self._tick = _tick_from(poll_interval)
         self._cipher_list = cipher_list
         self._session_end_callback = session_end_callback
-        # abort_session(): ends the current session at the next poll, so the
-        # server is free for a new client instead of staying in the old read
-        # loop until read_timeout.
-        self._abort = threading.Event()
-        self._in_session = False
 
-        self._running = False
+        self._run: _Run | None = None
         self._thread: threading.Thread | None = None
-        self._sock: socket.socket | None = None
-        self._ssl_ctx = ffi.NULL
-        # Must keep a reference to the cffi callback to prevent GC
-        self._psk_cb_handle: Any = None
 
     async def async_start(self) -> None:
         """Bind the UDP port and start serving.
@@ -154,28 +286,38 @@ class DTLSPSKServer:
         on this host, no permission) and ``RuntimeError`` if OpenSSL rejects
         the configuration (for example an unknown ``cipher_list``); the
         server is then not running and ``async_start()`` may be tried again.
+
         A no-op if the server is already running.
         """
-        if self._running:
+        if self._run is not None:
             return
 
         self._loop = asyncio.get_running_loop()
         sock = self._bind()
         try:
-            self._setup_ctx()
+            ctx, psk_cb_handle = self._setup_ctx()
         except BaseException:
             sock.close()
-            self._free_ctx()
             raise
-        self._sock = sock
-        self._running = True
-
-        self._thread = threading.Thread(
+        try:
+            run = _Run(sock, ctx, psk_cb_handle)
+        except BaseException:
+            self._lib.SSL_CTX_free(ctx)
+            sock.close()
+            raise
+        thread = threading.Thread(
             target=self._serve_loop,
+            args=(run,),
             name="dtls-psk-server",
             daemon=True,
         )
-        self._thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            self._release(run)  # no thread took ownership
+            raise
+        self._run = run
+        self._thread = thread
         _LOGGER.info("DTLS-PSK server started on %s:%d", self._host, self._port)
 
     def abort_session(self) -> None:
@@ -185,35 +327,52 @@ class DTLSPSKServer:
         to waiting for a client. A no-op between sessions, so it can never
         cut short the next client's session. Call it from the event loop.
         """
-        if self._in_session:
-            self._abort.set()
+        run = self._run
+        if run is not None and run.in_session:
+            run.abort.set()
+            run.wake()
 
     @property
     def in_session(self) -> bool:
         """Whether a client has completed a handshake and its session is open."""
-        return self._in_session
+        run = self._run
+        return run is not None and run.in_session
 
     async def async_stop(self) -> None:
         """Stop serving, end any session and release the port.
 
         Safe to call on a server that never started or failed to start.
+
+        The port and the OpenSSL state are released once serving has really
+        stopped, which is normally before this returns. If that takes
+        unusually long (in practice, a ``psk_callback`` that does not return),
+        this logs a warning and returns anyway after a short wait; the port
+        is then released as soon as serving does stop, and until then an
+        ``async_start()`` on the same port raises ``OSError``.
         """
-        self._running = False
-
-        # Unblock the listening socket
-        if self._sock:
-            with contextlib.suppress(OSError):
-                self._sock.close()
-
-        if self._thread and self._thread.is_alive():
-            # join() blocks — keep it off the event loop
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, self._thread.join, self._poll_interval * 5)
-            if self._thread.is_alive():
-                _LOGGER.warning("DTLS server thread did not exit in time")
-
-        self._free_ctx()
+        run, thread = self._run, self._thread
+        self._run = None
+        await self._end_run(run, thread)
         _LOGGER.info("DTLS-PSK server stopped")
+
+    async def _end_run(self, run: _Run | None, thread: threading.Thread | None) -> None:
+        """Tell a run to stop and wait, for a while, until its thread has exited."""
+        if run is not None:
+            run.stop.set()
+            run.wake()
+
+        if thread is not None and thread.is_alive():
+            # join() blocks — keep it off the event loop. The thread closes
+            # the socket and frees the SSL_CTX itself on its way out: doing
+            # either from here could pull them from under a call in progress,
+            # or let the thread read a recycled file descriptor.
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, thread.join, _STOP_WAIT)
+            if thread.is_alive():
+                _LOGGER.warning(
+                    "DTLS server thread did not exit in time; it will release port %d when it does",
+                    self._port,
+                )
 
     def _bind(self) -> socket.socket:
         """Create the UDP socket and bind it; raise OSError if that fails."""
@@ -221,28 +380,24 @@ class DTLSPSKServer:
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((self._host, self._port))
-            # SO_RCVTIMEO: wake blocking reads every poll_interval so the loop
-            # can notice async_stop(); idle sessions are ended after read_timeout
-            # (see _do_accept_and_stream) so a hard power-off can't wedge us.
-            secs = int(self._poll_interval)
-            usecs = int((self._poll_interval - secs) * 1_000_000)
-            sock.setsockopt(
-                socket.SOL_SOCKET,
-                socket.SO_RCVTIMEO,
-                struct.pack("ll", secs, usecs),
-            )
+            # Non-blocking: the thread waits in select() with its own
+            # deadlines and reads the datagrams itself.
+            sock.setblocking(False)
         except BaseException:
             sock.close()
             raise
         _LOGGER.debug("UDP socket bound to %s:%d", self._host, self._port)
         return sock
 
-    def _free_ctx(self) -> None:
-        """Free the SSL_CTX, if any, and drop the PSK callback handle."""
-        if self._ssl_ctx != ffi.NULL:
-            self._lib.SSL_CTX_free(self._ssl_ctx)
-            self._ssl_ctx = ffi.NULL
-        self._psk_cb_handle = None
+    def _release(self, run: _Run) -> None:
+        """Free a run's SSL_CTX and close its socket (by whoever owns the run)."""
+        if run.ctx != ffi.NULL:
+            self._lib.SSL_CTX_free(run.ctx)
+            run.ctx = ffi.NULL
+        run.psk_cb_handle = None
+        run.close_waiting()
+        with contextlib.suppress(OSError):
+            run.sock.close()
 
     def _call_on_loop(self, callback: Callable[[Any], Any], arg: Any) -> None:
         """Schedule a user callback on the loop that ran async_start()."""
@@ -267,137 +422,251 @@ class DTLSPSKServer:
             _LOGGER.exception("Error in PSK callback")
             return 0
 
-    def _setup_ctx(self) -> None:
-        """Create and configure the SSL_CTX."""
+    def _setup_ctx(self) -> tuple[Any, Any]:
+        """Create and configure an SSL_CTX; return it with its PSK callback handle."""
         method = self._lib.DTLS_server_method()
-        self._ssl_ctx = self._lib.SSL_CTX_new(method)
-        if self._ssl_ctx == ffi.NULL:
+        ctx = self._lib.SSL_CTX_new(method)
+        if ctx == ffi.NULL:
             raise RuntimeError(f"SSL_CTX_new failed: {get_error_string()}")
+        return ctx, self._configure_ctx(ctx)
 
-        # Create and set PSK callback — must keep reference
-        self._psk_cb_handle = ffi.callback(
+    def _configure_ctx(self, ctx: Any) -> Any:
+        """Set the callbacks and cipher list on an SSL_CTX; return the PSK callback handle."""
+        # The caller must keep the handle referenced while the SSL_CTX lives
+        psk_cb_handle = ffi.callback(
             "unsigned int(SSL *, const char *, unsigned char *, unsigned int)",
             self._psk_server_callback,
         )
-        self._lib.SSL_CTX_set_psk_server_callback(self._ssl_ctx, self._psk_cb_handle)
+        self._lib.SSL_CTX_set_psk_server_callback(ctx, psk_cb_handle)
 
         # Pin the suites; don't depend on the host OpenSSL's defaults
-        if self._lib.SSL_CTX_set_cipher_list(self._ssl_ctx, self._cipher_list.encode()) != 1:
+        if self._lib.SSL_CTX_set_cipher_list(ctx, self._cipher_list.encode()) != 1:
             raise RuntimeError(f"SSL_CTX_set_cipher_list failed: {get_error_string()}")
 
         # Cookie callbacks for DTLSv1_listen
-        self._lib.SSL_CTX_set_cookie_generate_cb(self._ssl_ctx, _cookie_generate)
-        self._lib.SSL_CTX_set_cookie_verify_cb(self._ssl_ctx, _cookie_verify)
+        self._lib.SSL_CTX_set_cookie_generate_cb(ctx, _cookie_generate)
+        self._lib.SSL_CTX_set_cookie_verify_cb(ctx, _cookie_verify)
+        return psk_cb_handle
 
-    def _serve_loop(self) -> None:
-        """Run the server loop (in the background thread)."""
-        while self._running:
-            try:
-                self._accept_and_stream()
-            except OSError:
-                if self._running:
-                    _LOGGER.exception("Error in DTLS accept loop")
-            except Exception:
-                if self._running:
-                    _LOGGER.exception("Unexpected error in DTLS server")
+    def _serve_loop(self, run: _Run) -> None:
+        """Run the server loop (in the background thread), then release the run."""
+        try:
+            while not run.stop.is_set():
+                try:
+                    self._accept_and_stream(run)
+                except Exception:
+                    if not run.stop.is_set():
+                        _LOGGER.exception("Unexpected error in DTLS server")
+        finally:
+            self._release(run)
 
-    def _accept_and_stream(self) -> None:
-        """Wait for a DTLS client, handshake, and read frames."""
-        ssl = self._lib.SSL_new(self._ssl_ctx)
+    def _accept_and_stream(self, run: _Run) -> None:
+        """Wait for a DTLS client, handshake, and read frames.
+
+        OpenSSL never reads the socket. The thread receives each datagram,
+        decides whether OpenSSL should see it, and if so puts that one
+        datagram in a memory BIO for OpenSSL to read. So OpenSSL handles one
+        datagram per call and comes back, whatever is queued behind it, and a
+        datagram from anyone but the client of the session never reaches it.
+        OpenSSL writes straight to the socket, through a datagram BIO whose
+        destination only this thread sets.
+        """
+        ssl = self._lib.SSL_new(run.ctx)
         if ssl == ffi.NULL:
             raise RuntimeError(f"SSL_new failed: {get_error_string()}")
-
+        addr = self._lib.BIO_ADDR_new()
         try:
-            self._do_accept_and_stream(ssl)
+            if addr == ffi.NULL:
+                raise RuntimeError("BIO_ADDR_new failed")
+            rbio = self._lib.BIO_new(self._lib.BIO_s_mem())
+            if rbio == ffi.NULL:
+                raise RuntimeError(f"BIO_new failed: {get_error_string()}")
+            wbio = self._lib.BIO_new_dgram(run.sock.fileno(), BIO_NOCLOSE)
+            if wbio == ffi.NULL:
+                raise RuntimeError(f"BIO_new_dgram failed: {get_error_string()}")
+            self._lib.SSL_set_bio(ssl, rbio, wbio)  # the SSL owns and frees both
+            # An empty memory BIO means "nothing yet, try again", not end of file
+            self._lib.BIO_ctrl(rbio, BIO_C_SET_BUF_MEM_EOF_RETURN, -1, ffi.NULL)
+
+            peer = self._listen(run, ssl, rbio, wbio, addr)
+            if peer is None:
+                return
+            try:
+                self._serve_client(run, ssl, rbio, peer)
+            finally:
+                # close_notify to the client; it only writes
+                self._lib.ERR_clear_error()
+                self._lib.SSL_shutdown(ssl)
+                self._lib.ERR_clear_error()
         finally:
-            self._lib.SSL_shutdown(ssl)
             self._lib.SSL_free(ssl)
+            if addr != ffi.NULL:
+                self._lib.BIO_ADDR_free(addr)
 
-    def _do_accept_and_stream(self, ssl: Any) -> None:
-        """Inner accept + stream logic for a single DTLS session."""
-        # Create a datagram BIO from our socket
-        assert self._sock is not None, "socket closed before accept"
-        bio = self._lib.BIO_new_dgram(self._sock.fileno(), BIO_NOCLOSE)
-        if bio == ffi.NULL:
-            raise RuntimeError(f"BIO_new_dgram failed: {get_error_string()}")
-
-        self._lib.SSL_set_bio(ssl, bio, bio)
-
-        # Listen for a ClientHello (with cookie exchange)
-        client_addr = self._lib.BIO_ADDR_new()
-        if client_addr == ffi.NULL:
-            raise RuntimeError("BIO_ADDR_new failed")
-
+    def _receive(self, run: _Run) -> tuple[bytes, bytes] | None:
+        """Take the next datagram off the socket: its content and its sender, if any."""
         try:
-            ret = self._lib.DTLSv1_listen(ssl, client_addr)
-            if ret <= 0:
-                err = self._lib.SSL_get_error(ssl, ret)
-                if not self._running:
-                    return
-                if ret == 0 or err == SSL_ERROR_WANT_READ:
-                    # Non-fatal: receive timeout (SYSCALL/WANT_READ with no
-                    # error queued), stale packet or incomplete ClientHello —
-                    # caller retries
-                    if err not in (SSL_ERROR_WANT_READ, SSL_ERROR_SYSCALL):
-                        _LOGGER.debug("DTLSv1_listen: non-fatal (ret=0, err=%d), retrying", err)
-                    return
-                raise RuntimeError(
-                    f"DTLSv1_listen failed (ret={ret}, err={err}): {get_error_string()}"
-                )
-        finally:
-            self._lib.BIO_ADDR_free(client_addr)
+            data, address = run.sock.recvfrom(_MAX_DATAGRAM)
+        except OSError:
+            return None
+        return data, _peer_bytes(address)
 
-        _LOGGER.debug("DTLS ClientHello received, performing handshake...")
+    def _receive_from(self, run: _Run, peer: bytes, timeout: float) -> bytes | None:
+        """Wait up to ``timeout`` for a datagram from ``peer``; drop any other on the way.
 
-        # Complete the handshake (retry on receive timeouts up to read_timeout)
+        Return its content, or None on a timeout, a wake-up, or after a
+        datagram that was dropped: the caller looks at its flags and deadlines
+        and calls again. A datagram with nothing in it is never DTLS: dropped
+        too, whoever sent it.
+        """
+        if not run.wait(min(timeout, self._tick)):
+            return None
+        received = self._receive(run)
+        if received is None:
+            return None
+        data, sender = received
+        if sender != peer or not data:
+            return None
+        return data
+
+    def _give(self, rbio: Any, data: bytes) -> None:
+        """Make ``data`` the one datagram OpenSSL reads next."""
+        # Whatever OpenSSL left of the previous one is not part of this one
+        self._lib.BIO_ctrl(rbio, BIO_CTRL_RESET, 0, ffi.NULL)
+        if self._lib.BIO_write(rbio, data, len(data)) != len(data):
+            raise RuntimeError(f"BIO_write failed: {get_error_string()}")
+        self._lib.ERR_clear_error()  # SSL_get_error() needs an empty queue
+
+    def _listen(self, run: _Run, ssl: Any, rbio: Any, wbio: Any, addr: Any) -> bytes | None:
+        """Answer ClientHellos until one passes the cookie exchange; return its sender.
+
+        None when the run is stopping. One datagram per turn: the flags are
+        looked at between any two, however fast they arrive.
+        """
+        failures = 0
+        while not run.stop.is_set():
+            if not run.wait(self._tick):
+                continue
+            received = self._receive(run)
+            if received is None:
+                continue
+            data, sender = received
+            if not data:
+                continue  # never DTLS
+            if sender[4:] == b"\x00\x00":
+                continue  # from port 0: there is nowhere to answer
+            # Any answer goes to the sender of this datagram, and nowhere
+            # else. From here on the BIO's destination is left alone: if this
+            # ClientHello passes, its sender is the client of the session.
+            port = struct.unpack("=H", sender[4:])[0]  # keeps the network byte order
+            if self._lib.BIO_ADDR_rawmake(addr, socket.AF_INET, sender[:4], 4, port) != 1:
+                raise RuntimeError(f"BIO_ADDR_rawmake failed: {get_error_string()}")
+            self._lib.BIO_ctrl(wbio, BIO_CTRL_DGRAM_SET_PEER, 0, addr)
+
+            self._give(rbio, data)
+            ret = self._lib.DTLSv1_listen(ssl, addr)
+            if ret >= 1:
+                return sender
+            if ret == 0:
+                # Nothing usable yet. A first ClientHello (answered with the
+                # cookie), a stale or malformed datagram: read the next one.
+                failures = 0
+                continue
+            err = self._lib.SSL_get_error(ssl, ret)
+            reason = get_error_string()
+            if err == SSL_ERROR_SYSCALL:
+                # The answer could not be sent to where this ClientHello says
+                # it came from (a broadcast address, an unreachable one).
+                # That is about the datagram, which anyone can send, not
+                # about the listener: drop it and carry on.
+                _LOGGER.debug("Could not answer a DTLS ClientHello from %s", _peer_text(sender))
+                continue
+            # That ClientHello could not be handled for another reason (a
+            # cookie callback failed): drop it. Not worth more than a debug
+            # line, unless it never stops.
+            failures += 1
+            if failures >= _MAX_LISTEN_FAILURES:
+                raise RuntimeError(f"DTLSv1_listen keeps failing (ret={ret}, err={err}): {reason}")
+            _LOGGER.debug("Dropped a DTLS ClientHello (ret=%d, err=%d): %s", ret, err, reason)
+        return None
+
+    def _serve_client(self, run: _Run, ssl: Any, rbio: Any, peer: bytes) -> None:
+        """Handshake with the client that passed the cookie exchange, then stream."""
+        _LOGGER.debug("DTLS ClientHello from %s, performing handshake...", _peer_text(peer))
+
         deadline = time.monotonic() + self._read_timeout
+        # DTLSv1_listen kept the ClientHello for the handshake to start from
+        self._lib.BIO_ctrl(rbio, BIO_CTRL_RESET, 0, ffi.NULL)
+        self._lib.ERR_clear_error()
         while True:
             ret = self._lib.SSL_do_handshake(ssl)
             if ret == 1:
                 break
             err = self._lib.SSL_get_error(ssl, ret)
-            if not self._running:
-                return
-            if err == SSL_ERROR_WANT_READ and time.monotonic() < deadline:
-                continue
-            raise RuntimeError(
-                f"SSL_do_handshake failed (ret={ret}, err={err}): {get_error_string()}"
-            )
+            if err != SSL_ERROR_WANT_READ:
+                raise RuntimeError(
+                    f"SSL_do_handshake failed (ret={ret}, err={err}): {get_error_string()}"
+                )
+
+            # Wait for the client's next datagram
+            data = None
+            next_turn = time.monotonic() + _HANDSHAKE_TICK
+            while data is None:
+                if run.stop.is_set():
+                    return
+                now = time.monotonic()
+                if now >= deadline:
+                    # DTLS drops a record that does not authenticate without a
+                    # word, so a client with the wrong key ends up here too
+                    raise RuntimeError(f"DTLS handshake with {_peer_text(peer)} timed out")
+                if now >= next_turn:
+                    # DTLSv1_handle_timeout(): send the last flight again if
+                    # its timer has run out. It reads nothing.
+                    next_turn = now + _HANDSHAKE_TICK
+                    self._lib.ERR_clear_error()
+                    if self._lib.SSL_ctrl(ssl, DTLS_CTRL_HANDLE_TIMEOUT, 0, ffi.NULL) < 0:
+                        raise RuntimeError(f"DTLSv1_handle_timeout failed: {get_error_string()}")
+                data = self._receive_from(run, peer, min(deadline, next_turn) - now)
+            self._give(rbio, data)
 
         _LOGGER.info("DTLS handshake complete, streaming active")
-        self._abort.clear()  # an abort aimed at a previous session doesn't apply
-        self._in_session = True
+        run.abort.clear()  # an abort aimed at a previous session doesn't apply
+        run.in_session = True
         try:
-            reason = self._read_frames(ssl)
+            reason = self._read_frames(run, ssl, rbio, peer)
         finally:
-            self._in_session = False
+            run.in_session = False
         _LOGGER.info("DTLS streaming session ended (%s)", reason)
-        if self._running and self._session_end_callback is not None:
+        if not run.stop.is_set() and self._session_end_callback is not None:
             self._call_on_loop(self._session_end_callback, reason)
 
-    def _read_frames(self, ssl: Any) -> str:
+    def _read_frames(self, run: _Run, ssl: Any, rbio: Any, peer: bytes) -> str:
         """Read frames until the session ends; return why it ended."""
         buf = ffi.new(f"unsigned char[{_READ_BUF_SIZE}]")
         last_frame = time.monotonic()
-        while self._running:
-            if self._abort.is_set():
-                _LOGGER.info("DTLS session aborted")
-                return "aborted"
-            ret = self._lib.SSL_read(ssl, buf, _READ_BUF_SIZE)
-            if ret <= 0:
+        # The datagram that completed the handshake may hold a first frame
+        self._lib.ERR_clear_error()
+        while not run.stop.is_set():
+            # Everything in the datagram OpenSSL has: one record per call
+            for _ in range(_MAX_RECORDS):
+                ret = self._lib.SSL_read(ssl, buf, _READ_BUF_SIZE)
+                if ret > 0:
+                    last_frame = time.monotonic()
+                    self._call_on_loop(self._frame_callback, bytes(ffi.buffer(buf, ret)))
+                    self._lib.ERR_clear_error()
+                    continue
                 err = self._lib.SSL_get_error(ssl, ret)
-                if err == SSL_ERROR_ZERO_RETURN:
-                    _LOGGER.info("DTLS client disconnected cleanly")
-                    return "closed"
-                if not self._running:
-                    # async_stop() cleared it from the event loop during the read
-                    break  # type: ignore[unreachable]
-                if err == SSL_ERROR_WANT_READ:
-                    # Receive timeout — keep the session unless it has gone idle
-                    if time.monotonic() - last_frame < self._read_timeout:
-                        continue
-                    _LOGGER.info("No DTLS data for %.0fs, ending session", self._read_timeout)
-                    return "idle"
+                if not (ret == 0 and err == SSL_ERROR_SYSCALL and self._lib.ERR_peek_error() == 0):
+                    break
+                # An application record with nothing in it. OpenSSL 3.0 and
+                # 3.1 report it like this; later versions drop it themselves.
+                # Not a frame and not a failure: on to the next record.
+            else:
+                err = SSL_ERROR_WANT_READ  # enough from one datagram
+            if err == SSL_ERROR_ZERO_RETURN:
+                _LOGGER.info("DTLS client disconnected cleanly")
+                return "closed"
+            if err != SSL_ERROR_WANT_READ:
                 _LOGGER.warning(
                     "SSL_read error (ret=%d, err=%d): %s",
                     ret,
@@ -406,11 +675,20 @@ class DTLSPSKServer:
                 )
                 return "error"
 
-            last_frame = time.monotonic()
-            frame = bytes(ffi.buffer(buf, ret))
-            self._dispatch_frame(frame)
+            # Wait for the client's next datagram. One that holds no frame (a
+            # retransmission, a record that does not authenticate) does not
+            # count as activity.
+            data = None
+            while data is None:
+                if run.stop.is_set():
+                    return "stopped"
+                if run.abort.is_set():
+                    _LOGGER.info("DTLS session aborted")
+                    return "aborted"
+                idle_for = time.monotonic() - last_frame
+                if idle_for >= self._read_timeout:
+                    _LOGGER.info("No DTLS data for %.1fs, ending session", self._read_timeout)
+                    return "idle"
+                data = self._receive_from(run, peer, self._read_timeout - idle_for)
+            self._give(rbio, data)
         return "stopped"
-
-    def _dispatch_frame(self, frame: bytes) -> None:
-        """Send a decrypted frame to the callback."""
-        self._call_on_loop(self._frame_callback, frame)

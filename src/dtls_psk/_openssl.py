@@ -26,6 +26,8 @@ _CDEF = """
     /* Error handling */
     unsigned long ERR_get_error(void);
     void ERR_error_string_n(unsigned long e, char *buf, size_t len);
+    unsigned long ERR_peek_error(void);
+    void ERR_clear_error(void);
 
     /* SSL method */
     const SSL_METHOD *DTLS_server_method(void);
@@ -57,23 +59,33 @@ _CDEF = """
     void SSL_free(SSL *ssl);
     int SSL_get_error(const SSL *ssl, int ret);
 
-    /* BIO */
+    /* BIO: a memory BIO to read from, a datagram BIO on the socket to write to */
+    const BIO_METHOD *BIO_s_mem(void);
+    BIO *BIO_new(const BIO_METHOD *type);
+    int BIO_write(BIO *b, const void *data, int dlen);
     BIO *BIO_new_dgram(int fd, int close_flag);
+    long BIO_ctrl(BIO *bp, int cmd, long larg, void *parg);
     void SSL_set_bio(SSL *ssl, BIO *rbio, BIO *wbio);
 
-    /* BIO_ADDR for DTLSv1_listen */
+    /* BIO_ADDR: where the datagram BIO sends, and for DTLSv1_listen */
     BIO_ADDR *BIO_ADDR_new(void);
     void BIO_ADDR_free(BIO_ADDR *addr);
+    int BIO_ADDR_rawmake(BIO_ADDR *ap, int family, const void *where,
+                         size_t wherelen, unsigned short port);
 
     /* DTLS */
     int DTLSv1_listen(SSL *ssl, BIO_ADDR *client_addr);
     int SSL_do_handshake(SSL *ssl);
     int SSL_read(SSL *ssl, void *buf, int num);
     int SSL_shutdown(SSL *ssl);
+    long SSL_ctrl(SSL *ssl, int cmd, long larg, void *parg);
 
     /* SSL_ERROR_* are macros, defined as Python constants below */
 
     /* BIO_NOCLOSE is a macro (0x00), not available as a runtime symbol */
+
+    /* BIO_dgram_set_peer, BIO_reset and BIO_set_mem_eof_return are macros
+       over BIO_ctrl; DTLSv1_handle_timeout is a macro over SSL_ctrl */
 """
 ffi.cdef(_CDEF)
 
@@ -136,9 +148,16 @@ def load_libssl() -> Any:
     return _libssl
 
 
-# Macro constants not available as runtime symbols in ABI mode
-BIO_NOCLOSE = 0x00
-SSL_ERROR_NONE = 0
+# Macro constants, not available as runtime symbols in ABI mode. Nothing checks
+# them against the library: each is copied from the OpenSSL header named
+# beside it (compared with the 3.5 and 3.6 headers; these numbers are part of
+# OpenSSL's binary interface and do not change within a major version).
+BIO_NOCLOSE = 0x00  # openssl/bio.h
+BIO_CTRL_RESET = 1  # openssl/bio.h; BIO_reset()
+BIO_CTRL_DGRAM_SET_PEER = 44  # openssl/bio.h; BIO_dgram_set_peer()
+BIO_C_SET_BUF_MEM_EOF_RETURN = 130  # openssl/bio.h; BIO_set_mem_eof_return()
+DTLS_CTRL_HANDLE_TIMEOUT = 74  # openssl/ssl.h; DTLSv1_handle_timeout()
+SSL_ERROR_NONE = 0  # openssl/ssl.h, as are the SSL_ERROR_* below
 SSL_ERROR_SSL = 1
 SSL_ERROR_WANT_READ = 2
 SSL_ERROR_WANT_WRITE = 3
