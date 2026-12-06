@@ -1,0 +1,108 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dtls-psk"
+version = "0.1.0"
+description = "Asyncio-facing DTLS 1.2 pre-shared-key (PSK) server on the system OpenSSL 3, through cffi"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+authors = [{ name = "83noit" }]
+keywords = ["dtls", "psk", "pre-shared-key", "openssl", "asyncio", "udp", "cffi", "home-assistant"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security :: Cryptography",
+    "Topic :: System :: Networking",
+    "Typing :: Typed",
+]
+dependencies = [
+    # ABI mode only (ffi.dlopen, ffi.callback), which any cffi 1.x has; 1.16.0 is the first
+    # release that supports Python 3.12, the oldest interpreter this package runs on.
+    "cffi>=1.16.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/83noit/dtls-psk"
+Repository = "https://github.com/83noit/dtls-psk"
+Issues = "https://github.com/83noit/dtls-psk/issues"
+Changelog = "https://github.com/83noit/dtls-psk/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+dev = [
+    "pytest>=9",
+    "pytest-asyncio>=1.4.1",
+    "ruff>=0.14",
+    "mypy>=1.19",
+    "types-cffi>=1.16",
+]
+
+[tool.uv]
+# Resolve only releases at least a week old, so a compromised upload has time to be yanked.
+exclude-newer = "7 days"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dtls_psk"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src", "/tests", "/README.md", "/CHANGELOG.md", "/LICENSE",
+]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I", "B", "UP", "N", "SIM", "RUF", "ASYNC", "PT", "T20", "D",
+    "ANN", "ARG", "C4", "DTZ", "ERA", "ICN", "ISC", "PIE", "RET", "RSE", "SLF", "TID", "TRY",
+]
+ignore = [
+    "D203",  # one-blank-line-before-class (conflicts with D211)
+    "D213",  # multi-line-summary-second-line (conflicts with D212)
+    "TRY003",  # long messages in exceptions are fine here
+    "ISC001",  # conflicts with the formatter
+    "D105",  # magic methods need no docstring
+    "D107",  # __init__ is documented by the class
+    "N818",  # exception names read better without an Error suffix here
+]
+
+[tool.ruff.lint.per-file-ignores]
+"src/**" = ["ANN401"]  # cffi handles and C callback arguments have no static type
+"tests/**" = [
+    "D", "ANN", "SLF001", "PLR2004", "ARG001", "ARG005", "PT018",
+    "ASYNC109", "ASYNC220", "ASYNC251",  # the DTLS client is a blocking `openssl s_client` child
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "pep257"
+
+[tool.ruff.lint.isort]
+known-first-party = ["dtls_psk"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
+packages = ["dtls_psk"]
+mypy_path = "src"
+
+[tool.pytest]
+minversion = "9.0"
+strict = true
+addopts = ["-ra", "-q"]
+filterwarnings = ["error"]
+log_level = "INFO"
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
