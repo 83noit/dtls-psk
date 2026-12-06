@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Actions are pinned to commit SHAs (Dependabot keeps them current). The uv cache is off when
+# a tag is being published, so a poisoned cache cannot reach the release.
+#
+# The tests need OpenSSL 3: libssl.so.3 for the package and the `openssl` binary as the DTLS
+# client. The Ubuntu runners ship both. DTLS_PSK_REQUIRE_OPENSSL makes a missing one an error
+# here, where locally the tests that need it are skipped.
+
+jobs:
+  check:
+    name: Lint, type-check and test (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    env:
+      DTLS_PSK_REQUIRE_OPENSSL: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - name: Sync
+        run: uv sync --locked --group dev --python ${{ matrix.python }}
+      - name: Ruff lint
+        run: uv run ruff check .
+      - name: Ruff format
+        run: uv run ruff format --check .
+      - name: mypy --strict
+        run: uv run mypy
+      - name: OpenSSL version
+        run: openssl version
+      - name: pytest
+        run: uv run pytest
+
+  lowest-bounds:
+    name: Test against the lowest declared versions (Python 3.12)
+    runs-on: ubuntu-latest
+    env:
+      DTLS_PSK_REQUIRE_OPENSSL: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - name: pytest
+        run: uv run --resolution lowest-direct --isolated --group dev --python 3.12 pytest
+
+  build:
+    name: Build the sdist and wheel, install and import the wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+      - name: Build
+        run: uv build
+      - name: Check the metadata
+        run: uvx twine@7.0.0 check --strict dist/*
+      - name: Both an sdist and a wheel
+        run: |
+          ls -l dist/
+          test "$(ls dist/*.tar.gz | wc -l)" -eq 1
+          test "$(ls dist/*.whl | wc -l)" -eq 1
+      - name: Install the wheel in a clean environment and import it
+        run: |
+          uv venv --python 3.12 /tmp/wheel-env
+          uv pip install --python /tmp/wheel-env/bin/python dist/*.whl
+          cd /tmp
+          /tmp/wheel-env/bin/python - <<'PY'
+          import importlib.metadata
+          import importlib.resources
+
+          import dtls_psk
+
+          assert dtls_psk.__all__ == ["DTLSPSKServer", "OpenSSLUnavailable", "load_libssl"]
+          assert importlib.resources.files("dtls_psk").joinpath("py.typed").is_file()
+          dtls_psk.load_libssl()
+          print("dtls-psk", importlib.metadata.version("dtls-psk"), "imports and loads libssl")
+          PY
+
+  zizmor:
+    name: Audit the workflows with zizmor
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+      - name: zizmor
+        run: uvx zizmor@1.32.0 --format=github .
+        env:
+          GH_TOKEN: ${{ github.token }}

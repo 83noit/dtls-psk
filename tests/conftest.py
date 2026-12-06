@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import socket
 import subprocess
@@ -53,6 +54,12 @@ def _client_problem() -> str | None:
 
 _LIBSSL_PROBLEM = _libssl_problem()
 _CLIENT_PROBLEM = _client_problem()
+
+# CI sets this: there, a host without OpenSSL 3 must fail the run, not skip most of it.
+if os.environ.get("DTLS_PSK_REQUIRE_OPENSSL") and (_LIBSSL_PROBLEM or _CLIENT_PROBLEM):
+    raise pytest.UsageError(
+        f"DTLS_PSK_REQUIRE_OPENSSL is set, but: {_LIBSSL_PROBLEM or _CLIENT_PROBLEM}"
+    )
 
 # Tests that load libssl in this process (anything that builds a server).
 requires_libssl = pytest.mark.skipif(_LIBSSL_PROBLEM is not None, reason=_LIBSSL_PROBLEM or "")
