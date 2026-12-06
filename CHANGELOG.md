@@ -7,7 +7,7 @@ the API or change defaults; a patch release only fixes bugs.
 
 ## [Unreleased]
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-06
 
 First release. The DTLS-PSK server of
 [ha-hue-entertainment](https://github.com/83noit/ha-hue-entertainment), until now bundled
