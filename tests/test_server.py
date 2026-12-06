@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import errno
 import inspect
+import itertools
 import logging
 import socket
 import struct
@@ -870,6 +871,37 @@ async def test_closed_loop_stops_delivery_with_one_log_line(caplog):
     await server.async_stop()
 
 
+# --- macOS: the system libssl is refused without being loaded ---------------
+
+
+def test_macos_system_libssl_raises_without_loading_it(monkeypatch) -> None:
+    """Loading the macOS system libssl aborts the process, so it is refused by its path."""
+    loaded: list[str] = []
+    monkeypatch.setattr(_openssl, "_libssl", None)
+    monkeypatch.setattr(_openssl.sys, "platform", "darwin")
+    monkeypatch.setattr(_openssl, "_find_lib", lambda _name: "/usr/lib/libssl.dylib")
+    monkeypatch.setattr(_openssl.ffi, "dlopen", loaded.append)
+    with pytest.raises(_openssl.OpenSSLUnavailable, match="LibreSSL"):
+        _openssl.load_libssl()
+    assert loaded == []
+
+
+@pytest.mark.parametrize(
+    ("platform", "path", "refused"),
+    [
+        ("darwin", "/usr/lib/libssl.dylib", True),
+        ("darwin", "/System/Library/Frameworks/libssl.dylib", True),
+        ("darwin", "/opt/openssl/lib/libssl.3.dylib", False),
+        ("darwin", "libssl.3.dylib", False),
+        ("linux", "libssl.so.3", False),
+        ("linux", "/usr/lib/libssl.so.3", False),
+    ],
+)
+def test_only_the_macos_system_library_is_refused(monkeypatch, platform, path, refused) -> None:
+    monkeypatch.setattr(_openssl.sys, "platform", platform)
+    assert _openssl._is_macos_system_library(path) is refused
+
+
 # --- datagrams from elsewhere must not hold or misdirect the server ---------
 #
 # The port is open to anyone who can send to it. Nothing a stranger sends may
@@ -1591,6 +1623,99 @@ async def test_start_while_running_on_the_same_loop_is_still_a_no_op():
     await server.async_stop()
 
 
+# --- an error that does not go away must not spin ----------------------------
+
+
+@requires_libssl
+async def test_serve_loop_backs_off_after_repeated_failures(caplog):
+    calls: list[float] = []
+    server = DTLSPSKServer(
+        "127.0.0.1", free_udp_port(), psk_callback=psk_callback, frame_callback=lambda _f: None
+    )
+
+    def always_failing(_run) -> None:
+        calls.append(time.monotonic())
+        raise RuntimeError("it is broken")
+
+    server._accept_and_stream = always_failing
+    await server.async_start()
+    thread = server._thread
+    await asyncio.sleep(1.0)
+    count = len(calls)
+
+    started = time.monotonic()
+    await server.async_stop()  # also during a wait between two tries
+    assert time.monotonic() - started < 0.5
+    assert not thread.is_alive()
+
+    # Tries at about 0, 0.1, 0.3 and 0.7 s: a handful, not thousands.
+    assert 2 <= count <= 6, count
+    gaps = [later - earlier for earlier, later in itertools.pairwise(calls)]
+    assert gaps == sorted(gaps), "the wait between tries should grow"
+    errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert len(errors) == count
+    assert sum(record.exc_info is not None for record in errors) == 1, "one traceback is enough"
+
+
+@requires_dtls_client
+async def test_serve_loop_recovers_after_failures(caplog):
+    got_frame = asyncio.Event()
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: got_frame.set()
+    )
+    real = server._accept_and_stream
+    failures = iter([RuntimeError("first"), RuntimeError("second")])
+
+    def failing_twice(run) -> None:
+        error = next(failures, None)
+        if error is not None:
+            raise error
+        real(run)
+
+    server._accept_and_stream = failing_twice
+    await server.async_start()
+    proc = _client(port)
+    try:
+        await _send_until(proc, got_frame)
+        assert server.in_session
+    finally:
+        _finish(proc)
+        await server.async_stop()
+
+
+# --- a start that fails leaks no SSL_CTX --------------------------------------
+
+
+class _CountingLib:
+    """libssl, counting the SSL_CTX objects created and freed."""
+
+    def __init__(self, real) -> None:
+        self._real = real
+        self.created = 0
+        self.freed = 0
+
+    def __getattr__(self, name: str):
+        return getattr(self._real, name)
+
+    def SSL_CTX_new(self, method):  # noqa: N802 - the C function's name
+        self.created += 1
+        return self._real.SSL_CTX_new(method)
+
+    def SSL_CTX_free(self, ctx) -> None:  # noqa: N802
+        self.freed += 1
+        self._real.SSL_CTX_free(ctx)
+
+
+def _counting_server(port: int, **kwargs) -> tuple[DTLSPSKServer, _CountingLib]:
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None, **kwargs
+    )
+    lib = _CountingLib(server._lib)
+    server._lib = lib
+    return server, lib
+
+
 def _port_is_free(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         try:
@@ -1598,6 +1723,46 @@ def _port_is_free(port: int) -> bool:
         except OSError:
             return False
     return True
+
+
+@requires_libssl
+class TestNoContextLeak:
+    async def test_cipher_list_of_the_wrong_type(self):
+        port = free_udp_port()
+        server, lib = _counting_server(port, cipher_list=b"PSK-AES128-GCM-SHA256")
+        with pytest.raises(AttributeError):
+            await server.async_start()
+        assert (lib.created, lib.freed) == (1, 1)
+        assert _port_is_free(port)
+        await server.async_stop()
+
+    async def test_callback_handle_cannot_be_made(self, monkeypatch):
+        port = free_udp_port()
+        server, lib = _counting_server(port)
+
+        def no_callback(*_args, **_kwargs):
+            raise MemoryError("no room for a callback")
+
+        monkeypatch.setattr(server_module.ffi, "callback", no_callback)
+        with pytest.raises(MemoryError):
+            await server.async_start()
+        assert (lib.created, lib.freed) == (1, 1)
+        assert _port_is_free(port)
+
+    async def test_cipher_list_openssl_rejects(self):
+        port = free_udp_port()
+        server, lib = _counting_server(port, cipher_list="NO-SUCH-CIPHER")
+        with pytest.raises(RuntimeError, match="SSL_CTX_set_cipher_list"):
+            await server.async_start()
+        assert (lib.created, lib.freed) == (1, 1)
+        assert _port_is_free(port)
+
+    async def test_normal_start_and_stop(self):
+        server, lib = _counting_server(free_udp_port())
+        await server.async_start()
+        assert (lib.created, lib.freed) == (1, 0)
+        await server.async_stop()
+        assert (lib.created, lib.freed) == (1, 1)
 
 
 # --- OpenSSL only ever sees one datagram, from the right sender --------------
@@ -2095,6 +2260,128 @@ async def test_unanswerable_client_hellos_do_not_stop_the_listener(
     finally:
         stranger.close()
         client.close()
+        await server.async_stop()
+
+
+# --- a socket that cannot be read ---------------------------------------------
+
+
+def _break_recvfrom(monkeypatch, server: DTLSPSKServer, calls: list[float]) -> None:
+    """Make every recvfrom() on the server's socket fail, as a broken socket would."""
+    broken = server._run.sock
+    real_recvfrom = socket.socket.recvfrom
+
+    def recvfrom(sock, *args):
+        if sock is broken:
+            calls.append(time.monotonic())
+            raise OSError(errno.EIO, "Input/output error")
+        return real_recvfrom(sock, *args)
+
+    monkeypatch.setattr(socket.socket, "recvfrom", recvfrom)
+
+
+@requires_libssl
+async def test_receive_error_while_listening_backs_off(caplog, monkeypatch):
+    """The datagram stays queued and the socket readable: retrying at once would spin."""
+    calls: list[float] = []
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
+    )
+    await server.async_start()
+    thread = server._thread
+    _break_recvfrom(monkeypatch, server, calls)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        sender.sendto(_raw_client_hello(b"", 0), ("127.0.0.1", port))
+    await asyncio.sleep(1.0)
+    count = len(calls)
+
+    started = time.monotonic()
+    await server.async_stop()
+    assert time.monotonic() - started < 0.5
+    assert not thread.is_alive()
+    assert 2 <= count <= 6, count  # at about 0, 0.1, 0.3 and 0.7 s
+    errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert len(errors) == count
+    assert "Input/output error" in caplog.text
+
+
+@requires_dtls_client
+async def test_receive_error_in_a_session_ends_it_as_an_error(caplog, monkeypatch):
+    ends: list[str] = []
+    got_frame, ended = asyncio.Event(), asyncio.Event()
+
+    def on_end(reason: str) -> None:
+        ends.append(reason)
+        ended.set()
+
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1",
+        port,
+        psk_callback=psk_callback,
+        frame_callback=lambda _f: got_frame.set(),
+        read_timeout=30.0,
+        session_end_callback=on_end,
+    )
+    await server.async_start()
+    proc = _client(port)
+    try:
+        await _send_until(proc, got_frame)
+        calls: list[float] = []
+        _break_recvfrom(monkeypatch, server, calls)
+        proc.stdin.write(_FRAME)
+        proc.stdin.flush()
+        await asyncio.wait_for(ended.wait(), 2)
+        assert ends == ["error"]
+        assert not server.in_session
+        assert "the socket cannot be read" in caplog.text
+    finally:
+        _finish(proc)
+        await server.async_stop()
+
+
+@requires_dtls_client
+async def test_memory_bio_is_freed_when_the_datagram_bio_cannot_be_made():
+    """The SSL frees its BIOs, but only once it has been given them."""
+    got_frame = asyncio.Event()
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: got_frame.set()
+    )
+    real = server._lib
+    made: list[object] = []
+    freed: list[object] = []
+    failures = [True]  # the first datagram BIO cannot be made
+
+    class Lib:
+        def __getattr__(self, name: str):
+            return getattr(real, name)
+
+        def BIO_new(self, method):  # noqa: N802 - the C function's name
+            bio = real.BIO_new(method)
+            made.append(bio)
+            return bio
+
+        def BIO_new_dgram(self, fd, close_flag):  # noqa: N802
+            if failures:
+                failures.pop()
+                return _openssl.ffi.NULL
+            return real.BIO_new_dgram(fd, close_flag)
+
+        def BIO_free(self, bio) -> int:  # noqa: N802
+            freed.append(bio)
+            return real.BIO_free(bio)
+
+    server._lib = Lib()
+    await server.async_start()
+    proc = _client(port)
+    try:
+        await _send_until(proc, got_frame)  # the serve loop tried again and works
+        assert len(made) == 2
+        assert freed == [made[0]], "the memory BIO of the failed attempt was not freed"
+    finally:
+        _finish(proc)
         await server.async_stop()
 
 

@@ -76,6 +76,12 @@ _HANDSHAKE_LOG_INTERVAL = 10.0
 # ClientHello after another but a fault: let the serve loop deal with it.
 _MAX_LISTEN_FAILURES = 50
 
+# After an unexpected error the serve loop waits before it tries again, twice
+# as long each time in a row up to the maximum, so that a fault that does not
+# go away costs a line in the log now and then instead of a busy core.
+_RETRY_FIRST = 0.1
+_RETRY_MAX = 5.0
+
 # Cookie secret for DTLSv1_listen DoS protection: per process, never sent
 _cookie_secret = os.urandom(32)
 _COOKIE_LEN = 16
@@ -575,7 +581,12 @@ class DTLSPSKServer:
         ctx = self._lib.SSL_CTX_new(method)
         if ctx == ffi.NULL:
             raise RuntimeError(f"SSL_CTX_new failed: {get_error_string()}")
-        return ctx, self._configure_ctx(ctx)
+        try:
+            psk_cb_handle = self._configure_ctx(ctx)
+        except BaseException:
+            self._lib.SSL_CTX_free(ctx)  # whatever went wrong, not leaked
+            raise
+        return ctx, psk_cb_handle
 
     def _configure_ctx(self, ctx: Any) -> Any:
         """Set the callbacks and cipher list on an SSL_CTX; return the PSK callback handle."""
@@ -597,13 +608,34 @@ class DTLSPSKServer:
 
     def _serve_loop(self, run: _Run) -> None:
         """Run the server loop (in the background thread), then release the run."""
+        failures = 0
         try:
             while not run.stop.is_set():
+                started = time.monotonic()
                 try:
                     self._accept_and_stream(run)
-                except Exception:
-                    if not run.stop.is_set():
-                        _LOGGER.exception("Unexpected error in DTLS server")
+                    failures = 0
+                except Exception as err:
+                    if run.stop.is_set():
+                        break
+                    if time.monotonic() - started > _RETRY_MAX:
+                        failures = 0  # it had been working: not the same trouble
+                    failures += 1
+                    delay = min(_RETRY_FIRST * 2 ** min(failures - 1, 16), _RETRY_MAX)
+                    if failures == 1:
+                        _LOGGER.exception(
+                            "Unexpected error in DTLS server; trying again in %.1f s", delay
+                        )
+                    else:
+                        # The traceback was logged the first time
+                        _LOGGER.error(  # noqa: TRY400
+                            "DTLS server failed again (%d times in a row): %r; "
+                            "trying again in %.1f s",
+                            failures,
+                            err,
+                            delay,
+                        )
+                    run.stop.wait(delay)
         finally:
             self._release(run)
 
@@ -630,7 +662,9 @@ class DTLSPSKServer:
                 raise RuntimeError(f"BIO_new failed: {get_error_string()}")
             wbio = self._lib.BIO_new_dgram(run.sock.fileno(), BIO_NOCLOSE)
             if wbio == ffi.NULL:
-                raise RuntimeError(f"BIO_new_dgram failed: {get_error_string()}")
+                reason = get_error_string()
+                self._lib.BIO_free(rbio)  # not the SSL's yet: nobody else would
+                raise RuntimeError(f"BIO_new_dgram failed: {reason}")
             self._lib.SSL_set_bio(ssl, rbio, wbio)  # the SSL owns and frees both
             # An empty memory BIO means "nothing yet, try again", not end of file
             self._lib.BIO_ctrl(rbio, BIO_C_SET_BUF_MEM_EOF_RETURN, -1, ffi.NULL)
@@ -652,10 +686,15 @@ class DTLSPSKServer:
                 self._lib.BIO_ADDR_free(addr)
 
     def _receive(self, run: _Run) -> tuple[bytes, bytes] | None:
-        """Take the next datagram off the socket: its content and its sender, if any."""
+        """Take the next datagram off the socket: its content and its sender, if any.
+
+        Any error other than "nothing there" is raised: the socket would stay
+        readable, and retrying at once would spin. The serve loop reports it
+        and backs off.
+        """
         try:
             data, address = run.sock.recvfrom(_MAX_DATAGRAM)
-        except OSError:
+        except (BlockingIOError, InterruptedError):
             return None
         return data, _peer_bytes(address)
 
@@ -791,6 +830,12 @@ class DTLSPSKServer:
         run.in_session = True
         try:
             reason = self._read_frames(run, ssl, rbio, peer)
+        except OSError as err:
+            # The socket failed. The session is over for the application like
+            # any other that broke; the listener meets the same error next
+            # and deals with it.
+            _LOGGER.warning("DTLS session lost, the socket cannot be read: %s", err)
+            reason = "error"
         finally:
             run.in_session = False
         _LOGGER.info("DTLS streaming session ended (%s)", reason)

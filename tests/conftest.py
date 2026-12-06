@@ -22,8 +22,9 @@ def free_udp_port() -> int:
 def _libssl_problem() -> str | None:
     """Say why libssl cannot be used here, or None if it can.
 
-    Probed in a child process: on macOS, loading the system's unversioned
-    libssl aborts the interpreter instead of raising.
+    Probed in a child process: a library that is not what it claims can take
+    the interpreter down instead of raising (the macOS system libssl did,
+    before the package learned to refuse it by its path).
     """
     probe = subprocess.run(
         [sys.executable, "-c", "from dtls_psk import load_libssl; load_libssl()"],

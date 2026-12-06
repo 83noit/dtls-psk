@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes.util
+import os
 import re
 import sys
 from typing import Any, cast
@@ -62,6 +63,7 @@ _CDEF = """
     /* BIO: a memory BIO to read from, a datagram BIO on the socket to write to */
     const BIO_METHOD *BIO_s_mem(void);
     BIO *BIO_new(const BIO_METHOD *type);
+    int BIO_free(BIO *a);
     int BIO_write(BIO *b, const void *data, int dlen);
     BIO *BIO_new_dgram(int fd, int close_flag);
     long BIO_ctrl(BIO *bp, int cmd, long larg, void *parg);
@@ -112,6 +114,20 @@ def _find_lib(name: str) -> str:
     return f"lib{name}.so.3"
 
 
+def _is_macos_system_library(path: str) -> bool:
+    """Whether ``path`` is a library that ships with macOS.
+
+    The libssl of macOS is LibreSSL, and macOS aborts a process that loads
+    it by its unversioned name instead of returning an error, so it has to be
+    recognised before dlopen. Only an absolute path can be told apart; a bare
+    name is left to the loader, which has no system ``libssl.3.dylib`` to find.
+    """
+    platform: str = sys.platform  # see _find_lib
+    if platform != "darwin" or not os.path.isabs(path):
+        return False
+    return os.path.realpath(path).startswith(("/usr/lib/", "/System/"))
+
+
 class OpenSSLUnavailable(RuntimeError):
     """libssl (OpenSSL 3) is missing or lacks a function this module declares."""
 
@@ -137,6 +153,11 @@ def load_libssl() -> Any:
     global _libssl
     if _libssl is None:
         name = _find_lib("ssl")
+        if _is_macos_system_library(name):
+            raise OpenSSLUnavailable(
+                f"{name} is the macOS system libssl (LibreSSL), not OpenSSL 3; "
+                "put an OpenSSL 3 libssl on the dynamic loader's path"
+            )
         try:
             lib = ffi.dlopen(name)
         except OSError as err:
