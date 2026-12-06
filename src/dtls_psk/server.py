@@ -66,13 +66,41 @@ _STOP_WAIT = 5.0
 # ClientHello after another but a fault: let the serve loop deal with it.
 _MAX_LISTEN_FAILURES = 50
 
-# Cookie secret for DTLSv1_listen DoS protection
+# Cookie secret for DTLSv1_listen DoS protection: per process, never sent
 _cookie_secret = os.urandom(32)
+_COOKIE_LEN = 16
+
+
+def _make_cookie(peer: bytes) -> bytes:
+    """Return the cookie for a client, identified by its raw address and port.
+
+    An HMAC over the peer under the per-process secret, as in OpenSSL's own
+    DTLS server: a cookie is only good from the address it was sent to, so a
+    sender must be able to receive at the address it claims before the server
+    spends anything on its handshake.
+    """
+    return hmac.new(_cookie_secret, peer, "sha256").digest()[:_COOKIE_LEN]
+
+
+def _cookie_matches(peer: bytes, cookie: bytes) -> bool:
+    """Whether ``cookie`` is the one issued to ``peer``."""
+    return hmac.compare_digest(cookie, _make_cookie(peer))
 
 
 def _peer_bytes(address: tuple[str, int]) -> bytes:
     """Return a socket address as raw address, then port, in network byte order (6 bytes)."""
     return socket.inet_aton(address[0]) + struct.pack("!H", address[1])
+
+
+# The sender of the ClientHello that the thread is handing to DTLSv1_listen,
+# for the cookie callbacks OpenSSL calls from inside it. Per thread: each
+# server has its own.
+_listening = threading.local()
+
+
+def _current_sender() -> bytes | None:
+    """Return who sent the ClientHello being answered (see _peer_bytes)."""
+    return getattr(_listening, "sender", None)
 
 
 def _peer_text(peer: bytes) -> str:
@@ -98,23 +126,39 @@ def _tick_from(poll_interval: float) -> float:
 
 # Module-level cookie callbacks — these don't need instance context.
 # Must be kept alive as module-level references to prevent GC.
+# Returning 0 makes DTLSv1_listen fail for that ClientHello, which _listen()
+# treats as the ClientHello dropped.
 @ffi.callback("int(SSL *, unsigned char *, unsigned int *)")
 def _cookie_generate(_ssl: Any, cookie: Any, cookie_len: Any) -> int:
-    """Generate a cookie for DTLS ClientHello verification."""
-    tag = hmac.new(_cookie_secret, b"dtls-cookie", "sha256").digest()[:16]
-    ffi.memmove(cookie, tag, len(tag))
-    cookie_len[0] = len(tag)
+    """Generate the cookie for the client whose ClientHello is being answered."""
+    try:
+        peer = _current_sender()
+        if peer is None:
+            _LOGGER.warning("No peer address for a DTLS ClientHello; dropping it")
+            return 0
+        tag = _make_cookie(peer)
+        ffi.memmove(cookie, tag, len(tag))
+        cookie_len[0] = len(tag)
+    except Exception:
+        _LOGGER.exception("Error generating a DTLS cookie")
+        return 0
     return 1
 
 
 @ffi.callback("int(SSL *, const unsigned char *, unsigned int)")
 def _cookie_verify(_ssl: Any, cookie: Any, cookie_len: int) -> int:
-    """Verify a cookie from a DTLS ClientHello retry."""
-    tag = hmac.new(_cookie_secret, b"dtls-cookie", "sha256").digest()[:16]
-    if cookie_len != len(tag):
+    """Verify that a ClientHello's cookie was issued to the address it comes from."""
+    try:
+        if cookie_len != _COOKIE_LEN:
+            return 0
+        peer = _current_sender()
+        if peer is None:
+            return 0
+        received = bytes(ffi.buffer(cookie, cookie_len))
+        return 1 if _cookie_matches(peer, received) else 0
+    except Exception:
+        _LOGGER.exception("Error verifying a DTLS cookie")
         return 0
-    received = ffi.buffer(cookie, cookie_len)[:]
-    return 1 if hmac.compare_digest(received, tag) else 0
 
 
 class _Run:
@@ -502,6 +546,7 @@ class DTLSPSKServer:
                 self._lib.SSL_shutdown(ssl)
                 self._lib.ERR_clear_error()
         finally:
+            _listening.sender = None
             self._lib.SSL_free(ssl)
             if addr != ffi.NULL:
                 self._lib.BIO_ADDR_free(addr)
@@ -567,6 +612,9 @@ class DTLSPSKServer:
             self._lib.BIO_ctrl(wbio, BIO_CTRL_DGRAM_SET_PEER, 0, addr)
 
             self._give(rbio, data)
+            # For the cookie callbacks. Left in place when the ClientHello
+            # passes: the handshake checks its cookie once more.
+            _listening.sender = sender
             ret = self._lib.DTLSv1_listen(ssl, addr)
             if ret >= 1:
                 return sender

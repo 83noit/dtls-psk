@@ -764,6 +764,70 @@ async def test_restarted_server_serves_a_client():
         await server.async_stop()
 
 
+# --- the handshake cookie is bound to the client's address ------------------
+
+_PEER_A = socket.inet_aton("192.0.2.10") + struct.pack("!H", 40000)
+_PEER_B = socket.inet_aton("192.0.2.11") + struct.pack("!H", 40000)
+_PEER_A_OTHER_PORT = socket.inet_aton("192.0.2.10") + struct.pack("!H", 40001)
+
+
+def test_cookie_differs_per_peer() -> None:
+    cookie = server_module._make_cookie(_PEER_A)
+    assert len(cookie) == server_module._COOKIE_LEN
+    assert cookie == server_module._make_cookie(_PEER_A)  # stable for one peer
+    assert cookie != server_module._make_cookie(_PEER_B)
+    assert cookie != server_module._make_cookie(_PEER_A_OTHER_PORT)
+
+
+def test_cookie_from_one_address_fails_for_another() -> None:
+    cookie = server_module._make_cookie(_PEER_A)
+    assert server_module._cookie_matches(_PEER_A, cookie)
+    assert not server_module._cookie_matches(_PEER_B, cookie)
+    assert not server_module._cookie_matches(_PEER_A_OTHER_PORT, cookie)
+    assert not server_module._cookie_matches(_PEER_A, cookie[:-1])
+    assert not server_module._cookie_matches(_PEER_A, b"")
+
+
+def test_cookie_depends_on_the_process_secret(monkeypatch) -> None:
+    cookie = server_module._make_cookie(_PEER_A)
+    monkeypatch.setattr(server_module, "_cookie_secret", b"\x00" * 32)
+    assert not server_module._cookie_matches(_PEER_A, cookie)
+
+
+@requires_dtls_client
+async def test_cookie_callbacks_see_the_client_address(monkeypatch):
+    """In a real handshake, the cookie is made and checked for the client's address and port."""
+    peers: list[bytes] = []
+    real_make_cookie = server_module._make_cookie
+
+    def recording_make_cookie(peer: bytes) -> bytes:
+        peers.append(peer)
+        return real_make_cookie(peer)
+
+    monkeypatch.setattr(server_module, "_make_cookie", recording_make_cookie)
+
+    got_frame = asyncio.Event()
+    port, client_port = free_udp_port(), free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1",
+        port,
+        psk_callback=psk_callback,
+        frame_callback=lambda _f: got_frame.set(),
+        poll_interval=0.05,
+    )
+    await server.async_start()
+    proc = _client(port, extra=["-bind", f"127.0.0.1:{client_port}"])
+    try:
+        await _send_until(proc, got_frame)
+    finally:
+        _finish(proc)
+        await server.async_stop()
+
+    expected = socket.inet_aton("127.0.0.1") + struct.pack("!H", client_port)
+    assert len(peers) >= 2  # generated for the first ClientHello, checked on the second
+    assert set(peers) == {expected}
+
+
 # --- datagrams from elsewhere must not hold or misdirect the server ---------
 #
 # The port is open to anyone who can send to it. Nothing a stranger sends may
@@ -1074,6 +1138,32 @@ async def test_second_client_is_ignored_during_a_session_and_served_after():
         await server.async_stop()
 
 
+@requires_libssl
+async def test_cookie_from_another_address_starts_no_handshake():
+    """A ClientHello carrying another client's cookie is answered with a fresh cookie only."""
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
+    )
+    await server.async_start()
+    honest, thief = _raw_socket(), _raw_socket()
+    try:
+        cookie = await _raw_cookie(honest, port)
+        thief.sendto(_raw_client_hello(cookie, 1), ("127.0.0.1", port))
+        reply = await asyncio.to_thread(thief.recv, 4096)
+        assert _handshake_type(reply) == 3  # a HelloVerifyRequest, not a ServerHello
+        assert reply[28 : 28 + reply[27]] != cookie
+
+        # The same cookie from the address it was issued to does start the handshake.
+        honest.sendto(_raw_client_hello(cookie, 1), ("127.0.0.1", port))
+        reply = await asyncio.to_thread(honest.recv, 4096)
+        assert _handshake_type(reply) == 2
+    finally:
+        honest.close()
+        thief.close()
+        await server.async_stop()
+
+
 # --- poll_interval is only a hint; deadlines are exact -----------------------
 
 
@@ -1131,6 +1221,53 @@ async def test_read_timeout_shorter_than_poll_interval_is_honoured():
 
 def _warnings_and_errors(caplog) -> list[logging.LogRecord]:
     return [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+@requires_libssl
+async def test_refused_client_hello_is_dropped_without_an_error(caplog, monkeypatch):
+    """A cookie callback that refuses a ClientHello drops it; the server keeps listening."""
+    monkeypatch.setattr(
+        server_module, "_current_sender", lambda: None
+    )  # makes both callbacks refuse
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
+    )
+    await server.async_start()
+    probe = _raw_socket()
+    probe.settimeout(0.3)
+    try:
+        for _ in range(3):
+            probe.sendto(_raw_client_hello(b"", 0), ("127.0.0.1", port))
+        with pytest.raises(TimeoutError):
+            await asyncio.to_thread(probe.recv, 4096)
+        assert server._thread.is_alive()
+        assert not any(record.levelno >= logging.ERROR for record in caplog.records)
+        assert not any(record.exc_info for record in caplog.records)
+    finally:
+        probe.close()
+        await server.async_stop()
+
+
+@requires_libssl
+async def test_client_hellos_that_keep_failing_become_an_error(caplog, monkeypatch):
+    """Dropping is for the odd ClientHello; a listener that never works is reported."""
+    monkeypatch.setattr(server_module, "_current_sender", lambda: None)
+    monkeypatch.setattr(server_module, "_MAX_LISTEN_FAILURES", 3)
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
+    )
+    await server.async_start()
+    probe = _raw_socket()
+    try:
+        for _ in range(5):
+            probe.sendto(_raw_client_hello(b"", 0), ("127.0.0.1", port))
+            await asyncio.sleep(0.05)
+        assert any("keeps failing" in str(record.exc_info) for record in caplog.records)
+    finally:
+        probe.close()
+        await server.async_stop()
 
 
 def _port_is_free(port: int) -> bool:
