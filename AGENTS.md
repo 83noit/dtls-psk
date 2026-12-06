@@ -38,6 +38,33 @@ tests/
   OpenSSL 3 prototype exactly, and a wrong one crashes the process. Declare only functions
   that are called. Macros (`SSL_ERROR_*`, `BIO_NOCLOSE`) are not symbols: they are Python
   constants. The tests resolve every declared function against the real `libssl`.
+- **The serve thread owns its socket and `SSL_CTX`** (`_Run` in `server.py`) and is the only
+  one to release them, when it exits. The event loop side only sets flags and waits. Never
+  close or free from the loop side something the thread may be using.
+- **OpenSSL never reads the socket, and the thread never sleeps inside OpenSSL.** The socket
+  is non-blocking; the thread waits in `select()` (`_Run.wait`) with its own deadlines and a
+  wake-up socket pair, receives each datagram itself and hands OpenSSL one at a time through a
+  memory BIO (`_give`). Do not give OpenSSL the socket to read, blocking or not: in one call
+  it reads until nothing usable is left, so it would read what is queued behind the datagram
+  that was checked, from anyone, and a fast enough sender would keep it from returning.
+- **A memory BIO is a byte stream, a socket is not.** What OpenSSL does not take with one
+  read stays in the BIO and would be read as another datagram. So no more of a datagram is
+  taken off the socket than OpenSSL reads in one go (`_MAX_DATAGRAM`), and the BIO is emptied
+  before each datagram (`_give`).
+- **`async_start()` and `async_stop()` can overlap**, on one event loop or across two: either
+  may be waiting for the old thread when the other is called. The last call decides
+  (`_calls`). Keep no asyncio lock, event or future on the server between calls: it would
+  belong to one loop, and the server outlives loops.
+- **Only the client's datagrams reach OpenSSL** once a client has passed the cookie exchange
+  (`_receive_from`), and empty datagrams never do. Replies go through a datagram BIO whose
+  destination only the thread sets, in `_listen`. Keep it that way: a datagram from anyone
+  else must not be able to fail a handshake, end a session, or attract a reply.
+- **Do not promise more than holds** about hostile traffic. The README's Limitations name
+  what is not defended against (a forged source address, a host that keeps starting
+  handshakes, a flood filling the receive buffer); a change that opens or closes such a gap
+  updates that list.
+- **A failed handshake is an expected event**, not an error: one rate-limited warning, no
+  traceback. Anyone can cause one.
 - **Dependencies:** `cffi` only. No compiled extension, no bundled OpenSSL.
 - **Never log a pre-shared key.** Identities are logged truncated.
 - Python 3.12 is the oldest supported interpreter.
@@ -46,7 +73,7 @@ tests/
 
 `nix develop` gives a shell with uv, Python 3.13 and OpenSSL 3 (the `openssl` command is the
 DTLS client in the tests, and its `libssl` is the one the package loads). Without Nix, install
-uv and an OpenSSL 3 yourself. On macOS the system `libssl` is LibreSSL and cannot be used.
+uv and an OpenSSL 3 yourself. On macOS the system `libssl` is LibreSSL and is refused.
 
 ```sh
 uv sync --group dev
@@ -57,7 +84,9 @@ uv run pytest
 uv build                   # sdist and wheel, in dist/
 ```
 
-Run all of them before every commit; CI runs the same commands on Python 3.12 and 3.13. Tests
+Run all of them before every commit; CI runs the same commands on Python 3.12, 3.13 and 3.14, and
+the tests again on other OpenSSL 3 lines, on Ubuntu and on Alpine with Home Assistant's own
+base image (the table at the top of `.github/workflows/ci.yaml`). Tests
 that need OpenSSL 3 are skipped where it is missing: check that the run you rely on skipped
 nothing (`DTLS_PSK_REQUIRE_OPENSSL=1` turns a missing OpenSSL into an error). The tests use
 real loopback UDP sockets and timing; if you touch the serve loop, run the suite several
