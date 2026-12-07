@@ -19,7 +19,8 @@ an asyncio datagram endpoint feeding OpenSSL through memory BIOs. The interface 
 - `psk_callback` runs during a handshake step, in a pool of two worker threads of the
   server's own (not the event loop's default executor, so the application's other blocking
   work does not delay handshakes). A slow one delays its own client; before, it held the
-  whole server.
+  whole server. One that never returns now holds up the interpreter's exit, since Python
+  waits for those threads; the old thread was a daemon thread and did not.
 - `async_stop()` releases the port before it returns, even while a `psk_callback` has not
   returned. Before, it gave up after 5 seconds with a warning and the port still held.
 - An event loop closed without `async_stop()` leaves the server inert: it holds the port until

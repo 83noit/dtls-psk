@@ -95,6 +95,9 @@ What you can rely on:
   functions.
 - `psk_callback` must be a plain synchronous function that returns quickly and is safe to call
   from any thread. It is not guaranteed to run on the event loop.
+- The server never interrupts a `psk_callback` that is running. One that does not return
+  holds a worker thread, and Python waits for that thread when the interpreter exits: the
+  exit is held up until the callback returns, and forever if it never does.
 - `session_end_callback` receives `"closed"` (the client sent close_notify), `"idle"` (no
   datagram for `read_timeout` seconds), `"aborted"` (`abort_session()`) or `"error"`. It is not
   called for a session cut short by `async_stop()`.
