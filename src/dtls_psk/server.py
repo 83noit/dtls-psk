@@ -71,6 +71,13 @@ _MAX_HANDSHAKES = 8
 # Datagrams kept for a client while a step of its handshake runs off the loop
 _MAX_QUEUED = 8
 
+# Worker threads for handshake steps, per server start. A pool of the
+# server's own, not the event loop's default executor: that one is shared
+# with the application's other blocking work, and the handshake limit keeps
+# running while a step waits in its queue. Two, so that one slow psk_callback
+# does not hold up every other client's handshake.
+_HANDSHAKE_WORKERS = 2
+
 # ClientHellos from addresses the server does not know yet, handed to the
 # cookie exchange per second at most, in all and from any one IP address
 # (whatever its source port). The rest are dropped: that path is the costlier
@@ -391,6 +398,8 @@ class _Serving:
         self._buf = ffi.new(f"unsigned char[{_READ_BUF_SIZE}]")
         self._tick: asyncio.TimerHandle | None = None
         self._sending = False
+        # Made at the first handshake step (see _HANDSHAKE_WORKERS)
+        self._executor: concurrent.futures.ThreadPoolExecutor | None = None
         # Errors outside a send of ours, in a row (see _RECEIVE_ERRORS)
         self._errors_in_a_row = 0
         self._first_error = -math.inf
@@ -645,15 +654,29 @@ class _Serving:
         client.busy = True
         with client.lock:
             client.running = True
+        if self._executor is None:
+            self._executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=_HANDSHAKE_WORKERS, thread_name_prefix="dtls-psk-handshake"
+            )
         try:
-            step = self.loop.run_in_executor(None, self._handshake_step, client)
-        except RuntimeError:  # the executor is shut down: the loop is going away
+            step = self._executor.submit(self._handshake_step, client)
+        except RuntimeError:  # shut down: the server is stopping
             with client.lock:
                 client.running = False
             client.busy = False
-            self._fail_handshake(client, "the event loop is shutting down")
+            self._fail_handshake(client, "the server is stopping")
             return
-        step.add_done_callback(lambda done: self.guarded(self._after_step, client, done))
+        step.add_done_callback(lambda done: self._step_done(client, done))
+
+    def _step_done(self, client: _Client, done: concurrent.futures.Future[Any]) -> None:
+        """In any thread: hand a finished step back to the loop, if there still is one.
+
+        If the loop is closed, there is nobody left to hand it to: the step
+        has already freed the client, since a closed loop means a closed
+        server (see _handshake_step).
+        """
+        with contextlib.suppress(RuntimeError):
+            self.loop.call_soon_threadsafe(self.guarded, self._after_step, client, done)
 
     def _handshake_step(self, client: _Client) -> tuple[int, int, str] | None:
         """In a worker thread: one SSL_do_handshake. The error queue is per thread: read here."""
@@ -681,14 +704,13 @@ class _Serving:
                 client.free()
         return None if ended else (ret, err, detail)
 
-    def _after_step(self, client: _Client, done: asyncio.Future[Any]) -> None:
+    def _after_step(self, client: _Client, done: concurrent.futures.Future[Any]) -> None:
         """Back on the loop: send what the step wrote, then go on, finish or fail."""
         if client.ended or self.closed:
             return
         client.busy = False
         if done.cancelled():
-            # The executor dropped the step before it ran (an application
-            # shutting it down): nobody holds the client
+            # The step was dropped before it ran: nobody holds the client
             with client.lock:
                 client.running = False
             self._fail_handshake(client, "the handshake step was cancelled")
@@ -923,6 +945,11 @@ class _Serving:
                     if endpoint is not None:
                         endpoint.close()
                 finally:
+                    if self._executor is not None:
+                        # Not waiting: a step still running frees its own
+                        # client, and one still queued skips OpenSSL
+                        self._executor.shutdown(wait=False)
+                        self._executor = None
                     self.lib.SSL_CTX_free(self.ctx)
                     self.ctx = ffi.NULL
                     self.psk_cb_handle = None

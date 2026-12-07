@@ -16,8 +16,10 @@ an asyncio datagram endpoint feeding OpenSSL through memory BIOs. The interface 
   Before, a client that passed the cookie exchange held the server alone until its handshake
   completed or was given up, up to 5 seconds. Sessions are still served one at a time: the
   first handshake to complete gets the session, and the others are dropped.
-- `psk_callback` runs in the event loop's default executor, during a handshake step. A slow
-  one delays its own client only; before, it held the whole server.
+- `psk_callback` runs during a handshake step, in a pool of two worker threads of the
+  server's own (not the event loop's default executor, so the application's other blocking
+  work does not delay handshakes). A slow one delays its own client; before, it held the
+  whole server.
 - `async_stop()` releases the port before it returns, even while a `psk_callback` has not
   returned. Before, it gave up after 5 seconds with a warning and the port still held.
 - An event loop closed without `async_stop()` leaves the server inert: it holds the port until

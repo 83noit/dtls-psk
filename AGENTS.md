@@ -43,8 +43,9 @@ tests/
   `server.py`): the transport, the `SSL_CTX`, every client's `SSL` object, the timers. Only
   that loop touches them, and `_Serving.close()` runs there, or from another thread only once
   that loop no longer runs (closed, or not running).
-- **The one exception is a handshake step**, `SSL_do_handshake`, which runs in the loop's
-  default executor because OpenSSL calls `psk_callback` from inside it. One step at a time
+- **The one exception is a handshake step**, `SSL_do_handshake`, which runs in the
+  serving's own two-thread pool (`_HANDSHAKE_WORKERS`; not the loop's default executor,
+  which the application shares) because OpenSSL calls `psk_callback` from inside it. One step at a time
   per client (`busy`); the client's datagrams queue meanwhile. A client ended while its step
   runs is freed by the worker when the step returns (`_Client.running` and `ended`, under
   `_Client.lock`), never by the loop. Each client keeps the PSK callback handle alive for that

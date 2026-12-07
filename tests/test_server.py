@@ -2768,35 +2768,78 @@ async def test_close_releases_the_port_even_if_ending_the_session_fails(monkeypa
     await server.async_stop()
 
 
-@requires_libssl
-async def test_no_psk_callback_after_stop():
-    """A handshake step still waiting for a worker when the server stops never runs."""
+def _handshake_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name.startswith("dtls-psk-handshake")]
+
+
+@requires_dtls_client
+async def test_no_handshake_step_runs_after_stop(monkeypatch):
+    """A step still waiting for a worker when the server stops never calls into OpenSSL."""
+    monkeypatch.setattr(server_module, "_HANDSHAKE_WORKERS", 1)
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_lookup(identity: str) -> bytes | None:
+        entered.set()
+        release.wait(5)  # holds the only worker
+        return psk_callback(identity)
+
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=slow_lookup, frame_callback=lambda _f: None
+    )
+    real = server._lib
+    steps: list[float] = []
+
+    class Lib:
+        def __getattr__(self, name: str):
+            return getattr(real, name)
+
+        def SSL_do_handshake(self, ssl) -> int:  # noqa: N802 - the C function's name
+            steps.append(time.monotonic())
+            return real.SSL_do_handshake(ssl)
+
+    server._lib = Lib()
+    before = _ssl_objects()
+    await server.async_start()
+    proc = _client(port)
+    queued = _raw_socket()
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        cookie = await _raw_cookie(queued, port)
+        queued.sendto(_raw_client_hello(cookie, 1), ("127.0.0.1", port))  # its step waits
+        assert await _until(lambda: len(server._serving.handshakes) == 2, 2)
+        await server.async_stop()
+        stopped = time.monotonic()
+    finally:
+        release.set()
+        queued.close()
+        _finish(proc)
+    assert await _until(lambda: _ssl_objects() == before), "a step did not free its client"
+    assert all(started < stopped for started in steps)
+    assert await _until(lambda: not _handshake_threads()), "the pool outlived the server"
+
+
+@requires_dtls_client
+async def test_a_busy_default_executor_does_not_delay_handshakes():
+    """The application's own blocking work does not hold handshake steps up."""
     loop = asyncio.get_running_loop()
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     loop.set_default_executor(executor)
     busy = threading.Event()
-    executor.submit(busy.wait, 5)  # the only worker is taken
-    asked: list[str] = []
-
-    def lookup(identity: str) -> bytes | None:
-        asked.append(identity)
-        return psk_callback(identity)
-
+    executor.submit(busy.wait, 10)  # the default executor's only worker is taken
+    got_frame = asyncio.Event()
     port = free_udp_port()
-    server = DTLSPSKServer("127.0.0.1", port, psk_callback=lookup, frame_callback=lambda _f: None)
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: got_frame.set()
+    )
     await server.async_start()
-    before = _ssl_objects()
-    client = _raw_socket()
+    proc = _client(port)
     try:
-        cookie = await _raw_cookie(client, port)
-        client.sendto(_raw_client_hello(cookie, 1), ("127.0.0.1", port))
-        assert await _until(lambda: server._serving is not None and server._serving.handshakes, 2)
-        await server.async_stop()
+        await _send_until(proc, got_frame, timeout=3.0)
     finally:
         busy.set()
-        client.close()
-    assert await _until(lambda: _ssl_objects() <= before, 2), "the queued step did not free"
-    assert asked == []
+        _finish(proc)
+        await server.async_stop()
 
 
 @requires_libssl

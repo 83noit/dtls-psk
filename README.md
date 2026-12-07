@@ -142,9 +142,11 @@ address and nowhere else. The DTLS timers (resending a lost flight, the handshak
 idle timeout) are event loop timers.
 
 OpenSSL calls `psk_callback` in the middle of a handshake, and a callback cannot be
-suspended. So each handshake step (`SSL_do_handshake`) runs in the event loop's default
-executor, one step at a time per client, and the client's datagrams wait meanwhile (8 at
-most). A slow `psk_callback` delays its own client and nothing else. Everything else (the
+suspended. So each handshake step (`SSL_do_handshake`) runs in a small pool of the server's
+own (two worker threads, made at the first handshake and shut down with the server), one
+step at a time per client, and the client's datagrams wait meanwhile (8 at most). A slow
+`psk_callback` delays its own client; it is not the event loop's default executor, so the
+application's other blocking work does not delay handshakes. Everything else (the
 cookie exchange, resending, reading a session's records) runs on the loop, and
 `frame_callback` and `session_end_callback` are scheduled there with `call_soon`.
 
@@ -159,8 +161,9 @@ connected to a client, so anyone can send to it. What reaches OpenSSL:
   OpenSSL. Everything else is dropped unread.
 
 `async_stop()` ends any session (with a close_notify), closes the socket and frees the
-OpenSSL state on the loop before it returns. A handshake step still running in the executor
-keeps its own `SSL` object and frees it when it returns.
+OpenSSL state on the loop before it returns. A handshake step still running in the pool
+keeps its own `SSL` object and frees it when it returns; one still waiting for a worker
+never calls into OpenSSL.
 
 ## Limitations
 
