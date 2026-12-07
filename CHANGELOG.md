@@ -7,6 +7,8 @@ the API or change defaults; a patch release only fixes bugs.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
 The server no longer has a thread of its own: it runs on the event loop that started it, with
 an asyncio datagram endpoint feeding OpenSSL through memory BIOs. The interface is unchanged.
 
@@ -139,6 +141,7 @@ Compared with the copy bundled in the integration:
 - A failed `async_start()` leaves the server stopped, so it can be started again.
 - The logger is `dtls_psk` (it was under the integration's name).
 
-[Unreleased]: https://github.com/83noit/dtls-psk/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/83noit/dtls-psk/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/83noit/dtls-psk/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/83noit/dtls-psk/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/83noit/dtls-psk/releases/tag/v0.1.0
