@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import errno
 import gc
@@ -1402,8 +1403,10 @@ class TestFailedHandshakes:
         finally:
             _finish(proc)
 
-    async def test_repeated_failures_are_rate_limited(self, server, caplog):
+    async def test_repeated_failures_are_rate_limited(self, server, caplog, monkeypatch):
         server, port, _frames = server
+        # Four clients from one address within a second: not the limit under test
+        monkeypatch.setattr(server_module, "_LISTEN_RATE_PER_ADDRESS", 100)
         caplog.set_level(logging.DEBUG, logger="dtls_psk")
         for _ in range(3):
             proc = _client_with(port, TEST_PSK_KEY.hex(), "nobody-we-know")
@@ -1608,28 +1611,50 @@ async def test_blocking_psk_callback_does_not_stall_the_loop():
 
 @requires_libssl
 async def test_listener_rate_limit_per_address(monkeypatch):
-    """ClientHellos from one address beyond its share are dropped; others are still answered."""
+    """ClientHellos from one IP address beyond its share are dropped, whatever the source port."""
     monkeypatch.setattr(server_module, "_LISTEN_RATE_PER_ADDRESS", 3)
     port = free_udp_port()
     server = DTLSPSKServer(
         "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
     )
     await server.async_start()
-    noisy, other = _raw_socket(), _raw_socket()
-    noisy.settimeout(0.3)
+    senders = [_raw_socket() for _ in range(2)]  # two source ports, one address
     try:
-        for _ in range(10):
-            noisy.sendto(_raw_client_hello(b"", 0), ("127.0.0.1", port))
+        for _ in range(5):
+            for sock in senders:
+                sock.sendto(_raw_client_hello(b"", 0), ("127.0.0.1", port))
         answers = 0
-        with contextlib.suppress(TimeoutError):
-            while True:
-                await asyncio.to_thread(noisy.recv, 4096)
-                answers += 1
+        for sock in senders:
+            sock.settimeout(0.3)
+            with contextlib.suppress(TimeoutError):
+                while True:
+                    await asyncio.to_thread(sock.recv, 4096)
+                    answers += 1
         assert answers == 3
-        await _raw_cookie(other, port)  # another address still has its share
     finally:
-        noisy.close()
-        other.close()
+        for sock in senders:
+            sock.close()
+        await server.async_stop()
+
+
+@requires_libssl
+async def test_only_client_hellos_count_against_the_rate_limit(monkeypatch):
+    monkeypatch.setattr(server_module, "_LISTEN_RATE", 3)
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
+    )
+    await server.async_start()
+    stranger, client = _raw_socket(), _raw_socket()
+    try:
+        for _ in range(50):
+            stranger.sendto(b"\x00" * 20, ("127.0.0.1", port))
+        stranger.sendto(_PLAINTEXT_FATAL_ALERT, ("127.0.0.1", port))
+        await asyncio.sleep(0.1)
+        await _raw_cookie(client, port)  # still answered
+    finally:
+        stranger.close()
+        client.close()
         await server.async_stop()
 
 
@@ -2087,8 +2112,11 @@ async def test_empty_datagram_from_the_client_does_not_fail_its_handshake(caplog
     [_PLAINTEXT_FATAL_ALERT, b"", _raw_client_hello(b"", 0)],
     ids=["alerts", "empty", "client-hellos"],
 )
-async def test_handshake_and_session_survive_a_stream_from_a_stranger(payload, caplog):
+async def test_handshake_and_session_survive_a_stream_from_a_stranger(payload, caplog, monkeypatch):
     """A stranger sending steadily cannot fail a client's handshake or end its session."""
+    # The stranger shares the client's loopback address: the rate limit is not under test
+    monkeypatch.setattr(server_module, "_LISTEN_RATE", 100_000)
+    monkeypatch.setattr(server_module, "_LISTEN_RATE_PER_ADDRESS", 100_000)
     ends: list[str] = []
     got_frame = asyncio.Event()
     port = free_udp_port()
@@ -2419,9 +2447,10 @@ async def test_receive_error_while_listening_backs_off(caplog, monkeypatch):
         await server.async_stop()
         assert time.monotonic() - started < 0.5
     assert _port_is_free(port)
-    assert 2 <= count <= 6, count  # at about 0, 0.1, 0.3 and 0.7 s
+    # Given up at about 0, 0.1, 0.3 and 0.7 s, each time after a short run of errors
     errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
-    assert len(errors) == count
+    assert 2 <= len(errors) <= 6, len(errors)
+    assert count <= len(errors) * server_module._RECEIVE_ERRORS + 2, count
     assert "Input/output error" in caplog.text
 
 
@@ -2688,3 +2717,102 @@ async def test_server_resends_its_flight_to_a_silent_client():
     finally:
         client.close()
         await server.async_stop()
+
+
+# --- found in review -------------------------------------------------------------
+
+
+@requires_libssl
+async def test_a_few_socket_errors_do_not_give_up_the_socket(caplog):
+    """A send that failed after waiting looks like any error: only a run of them is fatal."""
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
+    )
+    await server.async_start()
+    try:
+        serving = server._serving
+        assert serving is not None
+        endpoint = serving.endpoint
+        for _ in range(server_module._RECEIVE_ERRORS - 1):
+            endpoint.error_received(OSError(errno.EHOSTUNREACH, "No route to host"))
+        assert serving.endpoint is endpoint
+        assert _warnings_and_errors(caplog) == [], caplog.text
+        with _raw_socket() as client:
+            await _raw_cookie(client, port)
+    finally:
+        await server.async_stop()
+
+
+@requires_dtls_client
+async def test_close_releases_the_port_even_if_ending_the_session_fails(monkeypatch):
+    got_frame = asyncio.Event()
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: got_frame.set()
+    )
+    await server.async_start()
+    proc = _client(port)
+    try:
+        await _send_until(proc, got_frame)
+
+        def broken_send(_serving, _client) -> None:
+            raise RuntimeError("cannot send")
+
+        monkeypatch.setattr(server_module._Serving, "_send", broken_send)
+        await server.async_stop()
+    finally:
+        _finish(proc)
+    assert _port_is_free(port)
+    await server.async_start()  # and the same server starts again
+    await server.async_stop()
+
+
+@requires_libssl
+async def test_no_psk_callback_after_stop():
+    """A handshake step still waiting for a worker when the server stops never runs."""
+    loop = asyncio.get_running_loop()
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(executor)
+    busy = threading.Event()
+    executor.submit(busy.wait, 5)  # the only worker is taken
+    asked: list[str] = []
+
+    def lookup(identity: str) -> bytes | None:
+        asked.append(identity)
+        return psk_callback(identity)
+
+    port = free_udp_port()
+    server = DTLSPSKServer("127.0.0.1", port, psk_callback=lookup, frame_callback=lambda _f: None)
+    await server.async_start()
+    before = _ssl_objects()
+    client = _raw_socket()
+    try:
+        cookie = await _raw_cookie(client, port)
+        client.sendto(_raw_client_hello(cookie, 1), ("127.0.0.1", port))
+        assert await _until(lambda: server._serving is not None and server._serving.handshakes, 2)
+        await server.async_stop()
+    finally:
+        busy.set()
+        client.close()
+    assert await _until(lambda: _ssl_objects() <= before, 2), "the queued step did not free"
+    assert asked == []
+
+
+@requires_libssl
+async def test_a_failed_start_is_reported_to_both_overlapping_starts(monkeypatch):
+    async def failing_attach(_serving, sock) -> None:
+        await asyncio.sleep(0.05)
+        sock.close()
+        raise OSError(errno.ENOBUFS, "No buffer space available")
+
+    monkeypatch.setattr(server_module._Serving, "attach", failing_attach)
+    port = free_udp_port()
+    server = _new_server(port, lambda _f: None)
+    results = await asyncio.gather(
+        server.async_start(), server.async_start(), return_exceptions=True
+    )
+    assert isinstance(results[0], OSError)
+    assert isinstance(results[1], RuntimeError)
+    assert server._serving is None
+    assert _port_is_free(port)

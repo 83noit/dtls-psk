@@ -55,9 +55,11 @@ tests/
   nothing usable is left, so it would read what is queued behind the datagram that was
   checked, from anyone.
 - **Nothing raised may reach asyncio.** Datagrams, timers and step callbacks all go through
-  `_Serving.received` or `_guarded`, which report an unexpected error and back off. A
-  receive error makes the server give up the socket and bind again after a back-off
-  (`socket_failed`): a datagram transport cannot pause reading, and the error would repeat.
+  `_Serving.received` or `_Serving.guarded`, which report an unexpected error and back off.
+  A run of receive errors (`_RECEIVE_ERRORS`; asyncio does not say whether an error came from
+  a send or a receive, but only a receive error repeats at once) makes the server give up the
+  socket and bind again after a back-off (`socket_failed`): a datagram transport cannot pause
+  reading. Close a transport with `abort()`, then the socket (`_Endpoint.close`).
 - **A memory BIO is a byte stream, a socket is not.** What OpenSSL does not take with one
   read stays in the BIO and would be read as another datagram. So no more of a datagram is
   given to OpenSSL than it reads in one go (`_MAX_DATAGRAM`), and the BIO is emptied before

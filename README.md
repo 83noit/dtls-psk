@@ -184,9 +184,10 @@ keeps its own `SSL` object and frees it when it returns.
   and looked at in Python, on the event loop: a few microseconds each, between your other
   callbacks. A flood cannot keep the server from stopping or from ending a session, but it
   takes loop time while it lasts, and once the socket's receive buffer is full the operating
-  system drops datagrams, a client's among them. ClientHellos from new addresses are
-  answered 200 times a second at most, and 10 times a second from any one address; under a
-  flood of them, a new client may have to retry.
+  system drops datagrams, a client's among them. Datagrams from new addresses that are not
+  ClientHellos are dropped unread. ClientHellos from new addresses are answered 200 times a
+  second at most, and 10 times a second from any one IP address, whatever its source port;
+  under a flood of them, from many addresses or forged ones, a new client may have to retry.
 - **Same address for the whole handshake.** The cookie is tied to the client's address and
   port, so a client whose source address or port changes between its first and second
   ClientHello has to start again. Standard clients send both from one socket.

@@ -72,11 +72,19 @@ _MAX_HANDSHAKES = 8
 _MAX_QUEUED = 8
 
 # ClientHellos from addresses the server does not know yet, handed to the
-# cookie exchange per second at most, in all and from any one address. The
-# rest are dropped: that path is the costlier one, and the one a stranger
-# controls.
+# cookie exchange per second at most, in all and from any one IP address
+# (whatever its source port). The rest are dropped: that path is the costlier
+# one, and the one a stranger controls. Other datagrams from unknown
+# addresses are dropped before they count.
 _LISTEN_RATE = 200
 _LISTEN_RATE_PER_ADDRESS = 10
+
+# A receive error repeats at once, every turn of the loop, because the
+# datagram stays queued; a failed send does not. This many errors in a row,
+# outside a send of ours and with no datagram received between them, within
+# this many seconds, mean the socket cannot be read.
+_RECEIVE_ERRORS = 10
+_RECEIVE_ERROR_WINDOW = 0.1
 
 # Above this many bytes waiting in the transport, a reply is dropped instead
 # of queued: DTLS sends its flights again by itself.
@@ -315,19 +323,23 @@ class _Endpoint(asyncio.DatagramProtocol):
     def error_received(self, exc: Exception) -> None:
         """Pass on a failed send or receive."""
         if self.serving.endpoint is self:
-            self.serving.error_received(exc)
+            self.serving.guarded(self.serving.error_received, exc)
 
     def connection_lost(self, exc: Exception | None) -> None:
         """Report a transport closed by asyncio after a fatal error; ignore our own close."""
         if self.serving.endpoint is self and exc is not None:
-            self.serving.socket_failed(exc)
+            self.serving.guarded(self.serving.socket_failed, exc)
 
     def close(self) -> None:
         """Close the transport, if there is one, and the socket: the port is free on return.
 
-        The transport removes its reader at once and closes the socket on its
-        next turn; closing the socket here as well frees the port now, and
-        leaves the transport nothing to do but forget it. On an event loop
+        abort(), not close(): it drops what waits to be sent and removes the
+        transport's reader and writer at once, then closes the socket on its
+        next turn. close() would keep a writer registered on the descriptor
+        while replies wait, and closing the socket under it would leave that
+        stale registration to the next socket given the same number. With
+        nothing left registered, closing the socket here as well frees the
+        port now, and leaves the transport nothing to do but forget it. On an event loop
         that is already closed, the transport cannot even schedule that: the
         socket is closed all the same, and the transport warns that it was
         never closed when it is collected: right away, as nothing else holds
@@ -336,7 +348,7 @@ class _Endpoint(asyncio.DatagramProtocol):
         transport, self.transport = self.transport, None
         if transport is not None:
             with contextlib.suppress(RuntimeError):  # its event loop is closed
-                transport.close()
+                transport.abort()
         with contextlib.suppress(OSError):
             self.sock.close()
 
@@ -379,11 +391,14 @@ class _Serving:
         self._buf = ffi.new(f"unsigned char[{_READ_BUF_SIZE}]")
         self._tick: asyncio.TimerHandle | None = None
         self._sending = False
+        # Errors outside a send of ours, in a row (see _RECEIVE_ERRORS)
+        self._errors_in_a_row = 0
+        self._first_error = -math.inf
 
         # The listener: its rate limit, and DTLSv1_listen failures in a row
         self._listen_window = -math.inf
         self._listened = 0
-        self._listened_from: dict[Address, int] = {}
+        self._listened_from: dict[str, int] = {}
         self._listen_failures = 0
 
         # Back-off after unexpected errors (see _RETRY_FIRST)
@@ -423,7 +438,7 @@ class _Serving:
         self._end_all_handshakes()
         endpoint.close()
         delay = self._note_failure(err, "the DTLS socket failed")
-        self._rebind = self.loop.call_later(delay, self._start_rebind)
+        self._rebind = self.loop.call_later(delay, self.guarded, self._start_rebind)
 
     def _start_rebind(self) -> None:
         self._rebind = None
@@ -438,23 +453,36 @@ class _Serving:
         except Exception as err:  # reported, and tried again later
             if not self.closed:
                 delay = self._note_failure(err, "the DTLS port cannot be bound again")
-                self._rebind = self.loop.call_later(delay, self._start_rebind)
+                self._rebind = self.loop.call_later(delay, self.guarded, self._start_rebind)
         else:
             _LOGGER.info("DTLS-PSK server listening again on port %d", self.hooks.port)
         finally:
             self._rebinding = None
 
     def error_received(self, exc: Exception) -> None:
-        """Handle a failed send (the reply is lost, DTLS sends again) or receive."""
-        if self._sending or self._send_buffer() > 0:
-            # A reply that cannot reach where a datagram says it came from
-            # (a broadcast address, an unreachable one): anyone can cause
-            # that, and it is about the datagram, not the server.
-            _LOGGER.debug("Could not send a DTLS reply: %s", exc)
-            return
-        # The datagram stays queued and the socket readable: reading on
-        # would spin the event loop.
-        self.socket_failed(exc)
+        """Handle a failed send (the reply is lost, DTLS sends again) or receive.
+
+        asyncio does not say which. A send of ours that fails at once is
+        known (``_sending``); one that failed after waiting in the transport
+        is not, so a receive error is recognised by repeating (see
+        _RECEIVE_ERRORS).
+        """
+        if not self._sending:
+            now = time.monotonic()
+            if now - self._first_error > _RECEIVE_ERROR_WINDOW:
+                self._first_error = now
+                self._errors_in_a_row = 0
+            self._errors_in_a_row += 1
+            if self._errors_in_a_row >= _RECEIVE_ERRORS:
+                # The datagram stays queued and the socket readable: reading
+                # on would spin the event loop.
+                self._errors_in_a_row = 0
+                self.socket_failed(exc)
+                return
+        # A reply that cannot reach where a datagram says it came from (a
+        # broadcast address, an unreachable one): anyone can cause that, and
+        # it is about the datagram, not the server.
+        _LOGGER.debug("Could not send a DTLS reply, or receive: %s", exc)
 
     def _send_buffer(self) -> int:
         """Return how many bytes wait in the transport to be sent."""
@@ -486,6 +514,10 @@ class _Serving:
         self._sending = True
         try:
             transport.sendto(bytes(ffi.buffer(out, size)), client.address)
+        except RuntimeError:
+            # On a closed loop, a send that would have to wait cannot be
+            # queued: lost, as any datagram may be
+            _LOGGER.debug("Could not send a DTLS reply: the event loop is closed")
         finally:
             self._sending = False
 
@@ -497,6 +529,7 @@ class _Serving:
         Nothing raised here may reach the transport; an unexpected error
         makes the server drop what it receives for a while instead.
         """
+        self._errors_in_a_row = 0
         if self.closed or time.monotonic() < self._resume_at:
             return
         try:
@@ -532,23 +565,32 @@ class _Serving:
             raise RuntimeError(f"BIO_write failed: {get_error_string()}")
         self.lib.ERR_clear_error()  # SSL_get_error() needs an empty queue
 
-    def _may_listen(self, addr: Address) -> bool:
-        """Apply the listener's rate limit (see _LISTEN_RATE)."""
+    def _may_listen(self, data: bytes, addr: Address) -> bool:
+        """Whether a datagram from an unknown address goes to the cookie exchange.
+
+        Only what looks like a ClientHello (a handshake record holding a
+        ClientHello: content type 22, handshake type 1), and within the rate
+        limit (see _LISTEN_RATE). Anything else would be dropped by
+        DTLSv1_listen anyway.
+        """
+        if len(data) < 14 or data[0] != 22 or data[13] != 1:
+            return False
         now = time.monotonic()
         if now - self._listen_window >= 1.0:
             self._listen_window = now
             self._listened = 0
             self._listened_from.clear()
-        from_there = self._listened_from.get(addr, 0)
+        host = addr[0]
+        from_there = self._listened_from.get(host, 0)
         if self._listened >= _LISTEN_RATE or from_there >= _LISTEN_RATE_PER_ADDRESS:
             return False
         self._listened += 1
-        self._listened_from[addr] = from_there + 1
+        self._listened_from[host] = from_there + 1
         return True
 
     def _listen(self, data: bytes, addr: Address) -> None:
         """Answer a ClientHello from an address that has no client yet."""
-        if not self._may_listen(addr):
+        if not self._may_listen(data, addr):
             return
         if self.spare is None:
             self.spare = _Client(self.lib, self.ctx, self.psk_cb_handle)
@@ -586,7 +628,7 @@ class _Serving:
             self._fail_handshake(oldest, f"given up for a newer one ({_MAX_HANDSHAKES} open)")
         self.handshakes[addr] = spare
         limit = min(self.hooks.read_timeout, _HANDSHAKE_TIMEOUT)
-        spare.deadline = self.loop.call_later(limit, self._guarded, self._timed_out, spare)
+        spare.deadline = self.loop.call_later(limit, self.guarded, self._timed_out, spare)
         self._arm_tick()
         # DTLSv1_listen kept the ClientHello for the handshake to start from
         self.lib.BIO_ctrl(spare.rbio, BIO_CTRL_RESET, 0, ffi.NULL)
@@ -611,17 +653,24 @@ class _Serving:
             client.busy = False
             self._fail_handshake(client, "the event loop is shutting down")
             return
-        step.add_done_callback(lambda done: self._guarded(self._after_step, client, done))
+        step.add_done_callback(lambda done: self.guarded(self._after_step, client, done))
 
     def _handshake_step(self, client: _Client) -> tuple[int, int, str] | None:
         """In a worker thread: one SSL_do_handshake. The error queue is per thread: read here."""
         lib = self.lib
+        with client.lock:
+            ended = client.ended
         try:
-            lib.ERR_clear_error()
-            ret = lib.SSL_do_handshake(client.ssl)
-            err = lib.SSL_get_error(client.ssl, ret)
-            detail = "" if ret == 1 or err == SSL_ERROR_WANT_READ else get_error_string()
-            lib.ERR_clear_error()
+            if ended:
+                # Ended while the step waited for a worker (the server
+                # stopped, say): do not call into OpenSSL, nor psk_callback
+                ret, err, detail = 0, 0, ""
+            else:
+                lib.ERR_clear_error()
+                ret = lib.SSL_do_handshake(client.ssl)
+                err = lib.SSL_get_error(client.ssl, ret)
+                detail = "" if ret == 1 or err == SSL_ERROR_WANT_READ else get_error_string()
+                lib.ERR_clear_error()
         finally:
             with client.lock:
                 client.running = False
@@ -637,6 +686,13 @@ class _Serving:
         if client.ended or self.closed:
             return
         client.busy = False
+        if done.cancelled():
+            # The executor dropped the step before it ran (an application
+            # shutting it down): nobody holds the client
+            with client.lock:
+                client.running = False
+            self._fail_handshake(client, "the handshake step was cancelled")
+            return
         result = done.result()
         if result is None:
             return
@@ -664,7 +720,7 @@ class _Serving:
 
     def _arm_tick(self) -> None:
         if self._tick is None and self.handshakes and not self.closed:
-            self._tick = self.loop.call_later(_HANDSHAKE_TICK, self._guarded, self._on_tick)
+            self._tick = self.loop.call_later(_HANDSHAKE_TICK, self.guarded, self._on_tick)
 
     def _on_tick(self) -> None:
         """DTLSv1_handle_timeout() for each open handshake: send its last flight again if due.
@@ -714,7 +770,7 @@ class _Serving:
         self.session = client
         client.last_frame = self.loop.time()
         client.deadline = self.loop.call_at(
-            client.last_frame + self.hooks.read_timeout, self._guarded, self._idle, client
+            client.last_frame + self.hooks.read_timeout, self.guarded, self._idle, client
         )
         # The datagram that completed the handshake may hold a first frame,
         # and the client may have sent more while the last step ran
@@ -765,7 +821,7 @@ class _Serving:
             _LOGGER.info("No DTLS data for %.1fs, ending session", read_timeout)
             self._end_session(client, "idle")
         else:
-            client.deadline = self.loop.call_at(due, self._guarded, self._idle, client)
+            client.deadline = self.loop.call_at(due, self.guarded, self._idle, client)
 
     def abort_session(self) -> None:
         session = self.session
@@ -778,11 +834,13 @@ class _Serving:
         if self.session is client:
             self.session = None
         client.in_session = False
-        self.lib.ERR_clear_error()
-        self.lib.SSL_shutdown(client.ssl)  # close_notify to the client; it only writes
-        self.lib.ERR_clear_error()
-        self._send(client)
-        client.end()
+        try:
+            self.lib.ERR_clear_error()
+            self.lib.SSL_shutdown(client.ssl)  # close_notify to the client; it only writes
+            self.lib.ERR_clear_error()
+            self._send(client)
+        finally:
+            client.end()
         if reason is None:
             return
         _LOGGER.info("DTLS streaming session ended (%s)", reason)
@@ -791,7 +849,7 @@ class _Serving:
 
     # --- errors ------------------------------------------------------------
 
-    def _guarded(self, function: Callable[..., None], *args: Any) -> None:
+    def guarded(self, function: Callable[..., None], *args: Any) -> None:
         """Run a timer or a step's callback; an unexpected error must not escape to the loop."""
         if self.closed:
             return
@@ -845,22 +903,32 @@ class _Serving:
         if self._rebinding is not None:
             with contextlib.suppress(RuntimeError):  # its loop is closed
                 self._rebinding.cancel()
-        session = self.session
-        if session is not None:
-            self._end_session(session, None)
-        self._end_all_handshakes()
-        if self.spare is not None:
-            self.spare.end()
-            self.spare = None
-        endpoint, self.endpoint = self.endpoint, None
-        if endpoint is not None:
-            endpoint.close()
-        self.lib.SSL_CTX_free(self.ctx)
-        self.ctx = ffi.NULL
-        self.psk_cb_handle = None
-        self.lib.BIO_ADDR_free(self.unused_addr)
-        self.unused_addr = ffi.NULL
-        self.released.set_result(None)
+        # Each step whatever the one before did: a step that raised must not
+        # leave the port held or the SSL_CTX allocated for good.
+        try:
+            session = self.session
+            if session is not None:
+                self._end_session(session, None)
+        except Exception:
+            _LOGGER.exception("Error ending the DTLS session while stopping")
+        finally:
+            try:
+                self._end_all_handshakes()
+                if self.spare is not None:
+                    self.spare.end()
+                    self.spare = None
+            finally:
+                try:
+                    endpoint, self.endpoint = self.endpoint, None
+                    if endpoint is not None:
+                        endpoint.close()
+                finally:
+                    self.lib.SSL_CTX_free(self.ctx)
+                    self.ctx = ffi.NULL
+                    self.psk_cb_handle = None
+                    self.lib.BIO_ADDR_free(self.unused_addr)
+                    self.unused_addr = ffi.NULL
+                    self.released.set_result(None)
 
 
 class DTLSPSKServer:
@@ -979,6 +1047,13 @@ class DTLSPSKServer:
         serving = self._serving
         if serving is not None:
             if serving.loop is loop and not serving.closed:
+                if not serving.ready.done():
+                    # Another async_start() is still making the endpoint:
+                    # return once it has, failed or not, like that call
+                    with contextlib.suppress(Exception):
+                        await asyncio.wrap_future(serving.ready)
+                    if self._serving is not serving and self._calls == call:
+                        raise RuntimeError("the DTLS server could not be started")
                 return
             # Left over from another event loop (closed without async_stop(),
             # or just not this one): end it and start afresh here.

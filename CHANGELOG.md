@@ -27,7 +27,8 @@ an asyncio datagram endpoint feeding OpenSSL through memory BIOs. The interface 
 - A flood of datagrams takes time on the application's event loop instead of a thread of the
   library's own.
 - ClientHellos from new addresses are answered 200 times a second at most, and 10 times a
-  second from any one address; the rest are dropped.
+  second from any one IP address, whatever its source port; the rest are dropped, as are
+  datagrams from new addresses that are not ClientHellos.
 - OpenSSL is told the path takes 1200-byte datagrams. A memory BIO cannot say, and OpenSSL
   3.0 would otherwise split its last handshake flight.
 - A socket that cannot be read is given up and the port bound again, after a wait that grows
