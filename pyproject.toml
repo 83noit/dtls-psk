@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dtls-psk"
-version = "0.1.1"
+version = "0.2.0b1"
 description = "Asyncio-facing DTLS 1.2 pre-shared-key (PSK) server on the system OpenSSL 3, through cffi"
 readme = "README.md"
 license = "MIT"
