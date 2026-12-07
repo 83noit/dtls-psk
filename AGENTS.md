@@ -15,7 +15,7 @@ the interface and the design; read it first.
 ```
 src/dtls_psk/
   __init__.py      # the public names: DTLSPSKServer, OpenSSLUnavailable, load_libssl
-  server.py        # DTLSPSKServer: socket, OpenSSL context, serve loop, callback delivery
+  server.py        # DTLSPSKServer, and its asyncio endpoint, clients and OpenSSL state
   _openssl.py      # cffi declarations (ABI mode), libssl loading, error strings; internal
   py.typed
 tests/
@@ -29,36 +29,52 @@ tests/
 ## Rules for the code
 
 - **The public interface is a contract.** It is what `dtls_psk.__all__` exports and what the
-  `DTLSPSKServer` docstring and the README's "Interface" section promise. A thread-free
-  implementation is planned behind it, so do not expose threads, sockets or OpenSSL handles,
-  and do not promise timing tied to `poll_interval`. The tests under "the public interface" in
-  `tests/test_server.py` pin it; a change to it needs a changelog entry and the maintainer's
-  agreement.
+  `DTLSPSKServer` docstring and the README's "Interface" section promise. Do not expose
+  threads, sockets, transports or OpenSSL handles, and do not promise timing tied to
+  `poll_interval` (which this implementation ignores). The tests under "the public
+  interface" in `tests/test_server.py` pin it; a change to it needs a changelog entry and the
+  maintainer's agreement.
 - **ABI-mode cffi.** No compiler checks `_openssl.py`'s declarations: each must match the
   OpenSSL 3 prototype exactly, and a wrong one crashes the process. Declare only functions
-  that are called. Macros (`SSL_ERROR_*`, `BIO_NOCLOSE`) are not symbols: they are Python
-  constants. The tests resolve every declared function against the real `libssl`.
-- **The serve thread owns its socket and `SSL_CTX`** (`_Run` in `server.py`) and is the only
-  one to release them, when it exits. The event loop side only sets flags and waits. Never
-  close or free from the loop side something the thread may be using.
-- **OpenSSL never reads the socket, and the thread never sleeps inside OpenSSL.** The socket
-  is non-blocking; the thread waits in `select()` (`_Run.wait`) with its own deadlines and a
-  wake-up socket pair, receives each datagram itself and hands OpenSSL one at a time through a
-  memory BIO (`_give`). Do not give OpenSSL the socket to read, blocking or not: in one call
-  it reads until nothing usable is left, so it would read what is queued behind the datagram
-  that was checked, from anyone, and a fast enough sender would keep it from returning.
+  that are called. Macros (`SSL_ERROR_*`, `SSL_OP_*`, the `*_CTRL_*` numbers) are not
+  symbols: they are Python constants, each checked against the headers it names. The tests
+  resolve every declared function against the real `libssl`.
+- **Everything belongs to the event loop that started the server** (`_Serving` in
+  `server.py`): the transport, the `SSL_CTX`, every client's `SSL` object, the timers. Only
+  that loop touches them, and `_Serving.close()` runs there, or from another thread only once
+  that loop no longer runs (closed, or not running).
+- **The one exception is a handshake step**, `SSL_do_handshake`, which runs in the loop's
+  default executor because OpenSSL calls `psk_callback` from inside it. One step at a time
+  per client (`busy`); the client's datagrams queue meanwhile. A client ended while its step
+  runs is freed by the worker when the step returns (`_Client.running` and `ended`, under
+  `_Client.lock`), never by the loop. Each client keeps the PSK callback handle alive for that
+  reason. Nothing else calls OpenSSL off the loop.
+- **OpenSSL never touches the socket.** Each client has a read and a write memory BIO: each
+  datagram goes into the read BIO (`_give`), and what OpenSSL writes is sent by `_send`, to
+  that client's address only. Do not give OpenSSL the socket: in one call it reads until
+  nothing usable is left, so it would read what is queued behind the datagram that was
+  checked, from anyone.
+- **Nothing raised may reach asyncio.** Datagrams, timers and step callbacks all go through
+  `_Serving.received` or `_guarded`, which report an unexpected error and back off. A
+  receive error makes the server give up the socket and bind again after a back-off
+  (`socket_failed`): a datagram transport cannot pause reading, and the error would repeat.
 - **A memory BIO is a byte stream, a socket is not.** What OpenSSL does not take with one
   read stays in the BIO and would be read as another datagram. So no more of a datagram is
-  taken off the socket than OpenSSL reads in one go (`_MAX_DATAGRAM`), and the BIO is emptied
-  before each datagram (`_give`).
+  given to OpenSSL than it reads in one go (`_MAX_DATAGRAM`), and the BIO is emptied before
+  each datagram (`_give`).
 - **`async_start()` and `async_stop()` can overlap**, on one event loop or across two: either
-  may be waiting for the old thread when the other is called. The last call decides
-  (`_calls`). Keep no asyncio lock, event or future on the server between calls: it would
-  belong to one loop, and the server outlives loops.
-- **Only the client's datagrams reach OpenSSL** once a client has passed the cookie exchange
-  (`_receive_from`), and empty datagrams never do. Replies go through a datagram BIO whose
-  destination only the thread sets, in `_listen`. Keep it that way: a datagram from anyone
-  else must not be able to fail a handshake, end a session, or attract a reply.
+  may be waiting for a serving to be closed when the other is called, and a start waits for
+  every serving being closed (`_ending`) before it binds. The last call decides (`_calls`).
+  Keep no asyncio lock, event or future on the server between calls: it would belong to one
+  loop, and the server outlives loops (`_Serving.ready` and `released` are
+  `concurrent.futures` futures for that reason).
+- **Only a client's own datagrams reach its `SSL` object**, found by the sender's address;
+  during a session, nothing else reaches OpenSSL at all, and empty datagrams never do.
+  Replies go to the address the object was made for. Keep it that way: a datagram from
+  anyone else must not be able to fail a handshake, end a session, or attract a reply.
+- **The cookie and PSK callbacks find their client through `_clients`**, keyed by the
+  `SSL *` they are given. Register a `_Client` before OpenSSL can call back with it, and
+  remove it before `SSL_free`.
 - **Do not promise more than holds** about hostile traffic. The README's Limitations name
   what is not defended against (a forged source address, a host that keeps starting
   handshakes, a flood filling the receive buffer); a change that opens or closes such a gap
@@ -89,8 +105,8 @@ the tests again on other OpenSSL 3 lines, on Ubuntu and on Alpine with Home Assi
 base image (the table at the top of `.github/workflows/ci.yaml`). Tests
 that need OpenSSL 3 are skipped where it is missing: check that the run you rely on skipped
 nothing (`DTLS_PSK_REQUIRE_OPENSSL=1` turns a missing OpenSSL into an error). The tests use
-real loopback UDP sockets and timing; if you touch the serve loop, run the suite several
-times in a row.
+real loopback UDP sockets and timing; if you touch the receive path or the timers, run the
+suite several times in a row.
 
 `uv.lock` is tracked. Actions in the workflows are pinned to commit SHAs.
 

@@ -99,19 +99,20 @@ What you can rely on:
   datagram for `read_timeout` seconds), `"aborted"` (`abort_session()`) or `"error"`. It is not
   called for a session cut short by `async_stop()`.
 - A handshake may take as long as `read_timeout`, and never more than 5 seconds.
-- `async_stop()` and `abort_session()` do not wait for a timeout: the server acts on them as
-  soon as it has finished with the datagram it is handling. The one thing that can delay
-  them is a `psk_callback` that does not return.
+- `async_stop()` and `abort_session()` act at once; neither waits for a timeout. A
+  `psk_callback` that does not return holds up only the handshake it was called for.
 - `poll_interval` is a tuning hint for how often the server looks at its state when nothing
   happens. An implementation may ignore it, any value is accepted, and no timing depends on
   it.
 - Call `async_start()`, `async_stop()` and `abort_session()` from the event loop.
-- `async_stop()` normally returns with the port released. If serving takes unusually long to
-  stop (in practice, a `psk_callback` that does not return), it logs a warning and returns
-  after a short wait; the port is released when serving does stop, and until then
-  `async_start()` on that port raises `OSError`.
-- If the event loop is closed without `async_stop()`, the server logs a warning and stops by
-  itself at the next datagram it would have delivered.
+- `async_stop()` returns with the port released. The one exception is a server started on an
+  event loop that runs in another thread and does not get to the stop within 5 seconds:
+  `async_stop()` then logs a warning and returns, and the port is released when that loop
+  gets to it.
+- If the event loop is closed without `async_stop()`, the server can do nothing more: it
+  holds the port until `async_stop()` or `async_start()` is called from a running loop. That
+  call releases the port, and asyncio then warns (a `ResourceWarning`, silent by default)
+  that the closed loop's transport was never closed.
 - `async_start()` on a server that is already running on the calling event loop does
   nothing. On another event loop it stops the server and starts it again there, so that
   callbacks come to the calling loop.
@@ -133,70 +134,59 @@ logged.
 
 ## Design
 
-`async_start()` binds the socket, then starts one dedicated thread that does all the DTLS
-work. Your `frame_callback` and `session_end_callback` are handed to the event loop with
-`call_soon_threadsafe`, so they run on the loop like any other callback. Nothing in the
-library blocks the event loop: `async_stop()` waits for the thread through an executor.
+There is no thread of the library's own. `async_start()` binds the socket and hands it to an
+asyncio datagram endpoint on the calling loop. OpenSSL never touches the socket: each client
+has its own `SSL` object with two memory BIOs. Each datagram is written into the read BIO,
+and whatever OpenSSL writes into the write BIO is sent, as one datagram, to that client's
+address and nowhere else. The DTLS timers (resending a lost flight, the handshake limit, the
+idle timeout) are event loop timers.
 
-The thread never sleeps inside OpenSSL, and OpenSSL never reads the socket. The socket is
-non-blocking: the thread waits in `select()` for a datagram, for a wake-up from the event loop
-side (a socket pair), or for its next deadline (idle timeout, handshake limit). It receives
-each datagram itself, decides whether OpenSSL should see it, and if so hands OpenSSL that one
-datagram, through a memory BIO, and gets control back. Between any two datagrams it looks at
-its flags and deadlines, however fast datagrams arrive and whatever they contain.
+OpenSSL calls `psk_callback` in the middle of a handshake, and a callback cannot be
+suspended. So each handshake step (`SSL_do_handshake`) runs in the event loop's default
+executor, one step at a time per client, and the client's datagrams wait meanwhile (8 at
+most). A slow `psk_callback` delays its own client and nothing else. Everything else (the
+cookie exchange, resending, reading a session's records) runs on the loop, and
+`frame_callback` and `session_end_callback` are scheduled there with `call_soon`.
 
-One UDP socket serves the cookie exchange, the handshake and the session, and it is not
-connected to the client, so anyone can send to it. What the thread lets through:
+One UDP socket serves the cookie exchange, the handshakes and the session, and it is not
+connected to a client, so anyone can send to it. What reaches OpenSSL:
 
-- While no client is being served, every datagram that is not empty goes to OpenSSL's
-  cookie exchange, and the answer goes to its sender.
-- From the moment a client has passed the cookie exchange until its session ends, only
-  datagrams from that client's address and port go to OpenSSL. Everything else is dropped
-  unread.
+- While no session is open, a datagram from an address with a handshake in progress goes
+  to that handshake; any other non-empty datagram goes to the cookie exchange, and its
+  answer goes to its sender. Several handshakes can be open at once (8 at most); the first
+  to complete gets the session, and the others are dropped.
+- While a session is open, only datagrams from that client's address and port reach
+  OpenSSL. Everything else is dropped unread.
 
-OpenSSL writes to the socket directly, through a datagram BIO. Only the thread sets where
-that BIO sends: to the sender of the ClientHello being answered, and from then on to the
-client of the session.
-
-The thread alone uses the socket and the OpenSSL context, and it alone releases them, when it
-exits: stopping only signals it and waits.
-
-The consequences are worth knowing:
-
-- `psk_callback` is called by OpenSSL in the middle of the handshake, so it runs on that
-  thread, not on the loop. While it runs, nothing else does: keep it quick.
-- It is an asyncio-facing library, not a natively asynchronous one.
-
-A thread-free implementation (an asyncio datagram endpoint feeding OpenSSL through memory
-BIOs) is planned behind the same interface. The interface above is written so that the change
-needs nothing from callers, which is why it promises where callbacks run and says nothing
-about threads.
+`async_stop()` ends any session (with a close_notify), closes the socket and frees the
+OpenSSL state on the loop before it returns. A handshake step still running in the executor
+keeps its own `SSL` object and frees it when it returns.
 
 ## Limitations
 
 - **Server only.** There is no client.
-- **One client at a time.** From the moment a client has passed the cookie exchange until
-  its session ends (or you call `abort_session()`), datagrams from other addresses are
-  dropped. Another client is served when it retries after that. This is how it works today,
-  not a guarantee.
-- **A stalled handshake holds the server, for 5 seconds at most.** A client that passes the
-  cookie exchange and then stops answering keeps other clients out until the handshake is
-  given up: after `read_timeout`, or after 5 seconds if that is shorter. A client with the
-  wrong key looks the same, because DTLS drops what does not authenticate without a reply.
-- **Anyone who can receive at their own address can keep the server busy.** Passing the
-  cookie exchange needs no key. A host that starts one handshake after another and never
-  finishes them takes the server's single place 5 seconds at a time, and other clients are
-  not served meanwhile. Serving one client at a time has no defence against this.
+- **One session at a time.** From the moment a client has completed its handshake until its
+  session ends (or you call `abort_session()`), datagrams from other addresses are dropped.
+  Another client is served when it retries after that. This is how it works today, not a
+  guarantee.
+- **At most 8 handshakes at once.** Passing the cookie exchange needs no key. Each
+  handshake is given up after `read_timeout`, or after 5 seconds if that is shorter, and
+  when a ninth starts, the oldest is given up. A host that keeps starting handshakes from
+  several of its own addresses and never finishes them can push a real client's handshake
+  out; the client then has to start again.
 - **A forged source address is not filtered.** Datagrams are told apart by their source
   address and port. Someone who can forge the client's (on the same network segment, or on
   the path) reaches OpenSSL as if they were the client. In a session that achieves nothing:
   records that do not authenticate are dropped and do not count as activity. During a
   handshake, before there are keys, a forged alert or handshake message can make it fail, as
   with any DTLS server.
-- **A flood costs processor time and can crowd clients out.** Every datagram is received and
-  looked at in Python, on the one thread. A flood cannot keep the server from stopping or
-  from ending a session, but it uses a core while it lasts, and once the socket's receive
-  buffer is full the operating system drops datagrams, a client's among them.
+- **A flood slows your event loop and can crowd clients out.** Every datagram is received
+  and looked at in Python, on the event loop: a few microseconds each, between your other
+  callbacks. A flood cannot keep the server from stopping or from ending a session, but it
+  takes loop time while it lasts, and once the socket's receive buffer is full the operating
+  system drops datagrams, a client's among them. ClientHellos from new addresses are
+  answered 200 times a second at most, and 10 times a second from any one address; under a
+  flood of them, a new client may have to retry.
 - **Same address for the whole handshake.** The cookie is tied to the client's address and
   port, so a client whose source address or port changes between its first and second
   ClientHello has to start again. Standard clients send both from one socket.
@@ -208,8 +198,8 @@ about threads.
   application data to the client.
 - **IPv4 only**, one UDP port per server.
 - **DTLS 1.2 in practice.** The default cipher list allows one DTLS 1.2 suite.
-- At most 16397 bytes of a datagram are taken off the socket, as much as OpenSSL reads at a
-  time; the rest is cut off.
+- At most 16397 bytes of a datagram are given to OpenSSL, as much as it reads at a time; the
+  rest is cut off.
 - Datagrams are read into a 4096-byte buffer. It was written for small frames; larger
   datagrams are untested.
 

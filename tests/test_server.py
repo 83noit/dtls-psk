@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import gc
 import inspect
 import itertools
 import logging
@@ -64,21 +65,22 @@ class TestDTLSPSKServer:
 
     @pytest.mark.asyncio
     async def test_stop_is_prompt_while_listening(self):
-        """async_stop returns within a few poll intervals and the thread exits."""
+        """async_stop returns at once with the port released."""
+        port = free_udp_port()
         server = DTLSPSKServer(
             host="127.0.0.1",
-            port=free_udp_port(),
+            port=port,
             psk_callback=psk_callback,
             frame_callback=lambda _f: None,
             read_timeout=30.0,
             poll_interval=0.2,
         )
         await server.async_start()
-        await asyncio.sleep(0.3)  # thread is now blocked in DTLSv1_listen
+        await asyncio.sleep(0.3)
         started = time.monotonic()
         await server.async_stop()
-        assert time.monotonic() - started < 2.0
-        assert server._thread is not None and not server._thread.is_alive()
+        assert time.monotonic() - started < 0.5
+        assert _port_is_free(port)
 
     @pytest.mark.asyncio
     async def test_dtls_handshake_and_receive(self):
@@ -211,6 +213,15 @@ def _client(port: int, quiet: bool = True, extra: list[str] | None = None) -> su
     return subprocess.Popen(
         args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
+
+
+def _whole_frames(data: bytes) -> bool:
+    """Whether ``data`` is one test frame or more.
+
+    s_client sends what it finds on its input in one go: two frames written
+    before it gets to read them arrive as one record, so as one datagram.
+    """
+    return len(data) >= len(_FRAME) and data == _FRAME * (len(data) // len(_FRAME))
 
 
 async def _send_until(proc: subprocess.Popen, event: asyncio.Event, timeout: float = 5.0) -> None:
@@ -607,37 +618,60 @@ class TestCallbackDelivery:
 # --- stopping: who releases the socket and the OpenSSL state ----------------
 
 
-@requires_libssl
-async def test_stop_releases_the_socket_and_context_after_the_thread_exits():
-    server = DTLSPSKServer(
-        "127.0.0.1",
-        free_udp_port(),
-        psk_callback=psk_callback,
-        frame_callback=lambda _f: None,
-        poll_interval=0.1,
-    )
-    await server.async_start()
-    run, thread = server._run, server._thread
-    assert run is not None
-    assert thread is not None
-    assert run.sock.fileno() != -1
+def _ssl_objects() -> int:
+    """How many SSL objects the servers of this process hold."""
+    return len(server_module._clients)
 
-    await server.async_stop()
 
-    assert not thread.is_alive()
-    assert run.sock.fileno() == -1
-    assert run.ctx == _openssl.ffi.NULL
+async def _until(condition, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while not condition() and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    return bool(condition())
 
 
 @requires_dtls_client
-async def test_slow_stop_releases_nothing_while_the_thread_runs(caplog, monkeypatch):
-    """If the thread outlives async_stop(), its socket and SSL_CTX stay valid until it exits."""
-    monkeypatch.setattr(server_module, "_STOP_WAIT", 0.3)
+async def test_stop_releases_the_port_and_every_ssl_object():
+    """A session, then a handshake left open: after async_stop() nothing is held."""
+    before = _ssl_objects()
+    got_frame = asyncio.Event()
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: got_frame.set()
+    )
+    await server.async_start()
+    assert not _port_is_free(port)
+    proc = _client(port)
+    try:
+        await _send_until(proc, got_frame)
+        server.abort_session()
+    finally:
+        _finish(proc)
+    stalled = await _stalled_client(port)
+    try:
+        assert _ssl_objects() > before
+        await server.async_stop()
+    finally:
+        stalled.close()
+    assert _port_is_free(port)
+    assert server._serving is None
+    assert _ssl_objects() == before
+
+
+@requires_dtls_client
+@pytest.mark.parametrize("poll_interval", [0.01, 1.0, 1000])
+async def test_stop_is_prompt_while_psk_callback_blocks(poll_interval, caplog):
+    """A psk_callback that does not return holds a worker thread, not the server.
+
+    The port is free when async_stop() returns, and the server can start
+    again at once; the SSL object the worker holds is freed when it returns.
+    """
+    before = _ssl_objects()
     entered, release = threading.Event(), threading.Event()
 
     def slow_lookup(identity: str) -> bytes | None:
         entered.set()
-        release.wait(10)  # holds the thread inside the handshake
+        release.wait(10)
         return psk_callback(identity)
 
     port = free_udp_port()
@@ -646,42 +680,26 @@ async def test_slow_stop_releases_nothing_while_the_thread_runs(caplog, monkeypa
         port,
         psk_callback=slow_lookup,
         frame_callback=lambda _f: None,
-        poll_interval=0.05,
+        poll_interval=poll_interval,
     )
     await server.async_start()
-    run, thread = server._run, server._thread
-    assert run is not None
-    assert thread is not None
     proc = _client(port)
     try:
         assert await asyncio.to_thread(entered.wait, 5), "the handshake never reached the lookup"
-
         started = time.monotonic()
-        await server.async_stop()  # gives up waiting after a few poll intervals
-        assert time.monotonic() - started < 2.0
-
-        assert thread.is_alive()
-        assert run.sock.fileno() != -1, "socket closed under a running thread"
-        assert run.ctx != _openssl.ffi.NULL, "SSL_CTX freed under a running thread"
-        assert "did not exit in time" in caplog.text
+        await server.async_stop()
+        assert time.monotonic() - started < 0.3
+        assert _port_is_free(port)
         assert not server.in_session
+        assert _ssl_objects() == before + 1, "the worker's SSL object was freed under it"
 
-        # Until the thread lets go of the port, starting again fails cleanly.
-        with pytest.raises(OSError, match="in use"):
-            await server.async_start()
+        await server.async_start()  # the same port, straight away
+        await server.async_stop()
     finally:
         release.set()
-        await asyncio.to_thread(thread.join, 5)
         _finish(proc)
-
-    # The thread released everything itself on its way out.
-    assert not thread.is_alive()
-    assert run.sock.fileno() == -1
-    assert run.ctx == _openssl.ffi.NULL
-
-    # And the server can be started again on the same port.
-    await server.async_start()
-    await server.async_stop()
+    assert await _until(lambda: _ssl_objects() == before), "the worker did not free its SSL"
+    assert _warnings_and_errors(caplog) == [], caplog.text
 
 
 # --- the port is held exclusively --------------------------------------------
@@ -832,43 +850,31 @@ async def test_cookie_callbacks_see_the_client_address(monkeypatch):
 # --- the event loop goes away without async_stop() --------------------------
 
 
-@requires_dtls_client
-async def test_closed_loop_stops_delivery_with_one_log_line(caplog):
-    """A loop closed under a running server ends the run quietly: one line, not one per frame."""
+@requires_libssl
+def test_a_closed_loop_leaves_the_server_inert_until_stopped() -> None:
+    """Without async_stop(), a closed loop keeps the port; a stop from a live loop frees it.
+
+    Nothing can run on a closed loop, so the server cannot stop by itself.
+    The transport, which asyncio could not close on its loop, says so when
+    it is collected: that is the documented cost of not stopping.
+    """
     port = free_udp_port()
-    server = DTLSPSKServer(
-        "127.0.0.1",
-        port,
-        psk_callback=psk_callback,
-        frame_callback=lambda _f: None,
-        poll_interval=0.05,
-    )
-    await server.async_start()
-    run, thread = server._run, server._thread
-    assert run is not None
-    assert thread is not None
+    server = _new_server(port, lambda _f: None)
+    asyncio.run(server.async_start())  # the loop is closed with the server running
 
-    # Stand in for the application's loop having been closed.
-    gone = asyncio.new_event_loop()
-    gone.close()
-    server._loop = gone
-
-    proc = _client(port)
+    assert not _port_is_free(port)
+    probe = _raw_socket()
+    probe.settimeout(0.3)
     try:
-        deadline = time.monotonic() + 5
-        while thread.is_alive() and time.monotonic() < deadline:
-            proc.stdin.write(_FRAME)
-            proc.stdin.flush()
-            await asyncio.sleep(0.05)
+        probe.sendto(_raw_client_hello(b"", 0), ("127.0.0.1", port))
+        with pytest.raises(TimeoutError):
+            probe.recv(4096)  # nobody reads the socket
     finally:
-        _finish(proc)
+        probe.close()
 
-    assert not thread.is_alive(), "the server kept running without a loop to deliver to"
-    assert run.sock.fileno() == -1  # and it let go of the port
-    messages = [record.getMessage() for record in caplog.records]
-    assert sum("event loop was closed" in message for message in messages) == 1
-    assert not any(record.levelname == "ERROR" for record in caplog.records)
-    await server.async_stop()
+    with pytest.warns(ResourceWarning, match="unclosed transport"):
+        asyncio.run(server.async_stop())
+    assert _port_is_free(port)
 
 
 # --- macOS: the system libssl is refused without being loaded ---------------
@@ -1056,14 +1062,13 @@ class TestJunkDatagrams:
 
     async def test_stop_works_under_junk(self, session, caplog):
         server, port, _proc, _got_frame, _ended, ends = session
-        thread = server._thread
         with _Junk(port) as junk:
             await asyncio.sleep(0.1)
             started = time.monotonic()
             await server.async_stop()
             assert time.monotonic() - started < 0.5
-            assert not thread.is_alive()
-            assert "did not exit in time" not in caplog.text
+            assert _port_is_free(port)
+            assert _warnings_and_errors(caplog) == [], caplog.text
             assert ends == []
             await asyncio.sleep(0.1)
             assert junk.received() == []
@@ -1084,14 +1089,13 @@ async def test_stop_works_under_junk_while_listening(caplog):
         "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
     )
     await server.async_start()
-    thread = server._thread
     with _Junk(port):
         await asyncio.sleep(0.2)
         started = time.monotonic()
         await server.async_stop()
         assert time.monotonic() - started < 0.5
-    assert not thread.is_alive()
-    assert "did not exit in time" not in caplog.text
+    assert _port_is_free(port)
+    assert _warnings_and_errors(caplog) == [], caplog.text
 
 
 @requires_dtls_client
@@ -1136,7 +1140,6 @@ async def test_stop_works_during_a_stalled_handshake_under_junk(caplog):
         read_timeout=30.0,
     )
     await server.async_start()
-    thread = server._thread
     stalled = await _stalled_client(port)
     try:
         with _Junk(port) as junk:
@@ -1145,8 +1148,8 @@ async def test_stop_works_during_a_stalled_handshake_under_junk(caplog):
             started = time.monotonic()
             await server.async_stop()
             assert time.monotonic() - started < 0.5
-            assert not thread.is_alive()
-            assert "did not exit in time" not in caplog.text
+            assert _port_is_free(port)
+            assert _warnings_and_errors(caplog) == [], caplog.text
             assert junk.received() == []
     finally:
         stalled.close()
@@ -1244,21 +1247,21 @@ async def test_cookie_from_another_address_starts_no_handshake():
 @requires_libssl
 @pytest.mark.parametrize("poll_interval", [0, -1, 1e-9, float("nan"), float("inf"), 1000, "soon"])
 async def test_any_poll_interval_gives_a_stoppable_server(poll_interval, caplog):
+    port = free_udp_port()
     server = DTLSPSKServer(
         "127.0.0.1",
-        free_udp_port(),
+        port,
         psk_callback=psk_callback,
         frame_callback=lambda _f: None,
         poll_interval=poll_interval,
     )
     await server.async_start()
-    thread = server._thread
     await asyncio.sleep(0.05)
     started = time.monotonic()
     await server.async_stop()
     assert time.monotonic() - started < 0.5
-    assert not thread.is_alive()
-    assert "did not exit in time" not in caplog.text
+    assert _port_is_free(port)
+    assert _warnings_and_errors(caplog) == [], caplog.text
 
 
 @requires_dtls_client
@@ -1427,9 +1430,7 @@ class TestFailedHandshakes:
 @requires_libssl
 async def test_refused_client_hello_is_dropped_without_an_error(caplog, monkeypatch):
     """A cookie callback that refuses a ClientHello drops it; the server keeps listening."""
-    monkeypatch.setattr(
-        server_module, "_current_sender", lambda: None
-    )  # makes both callbacks refuse
+    monkeypatch.setattr(server_module, "_sender_of", lambda _ssl: None)  # both callbacks refuse
     port = free_udp_port()
     server = DTLSPSKServer(
         "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
@@ -1442,7 +1443,6 @@ async def test_refused_client_hello_is_dropped_without_an_error(caplog, monkeypa
             probe.sendto(_raw_client_hello(b"", 0), ("127.0.0.1", port))
         with pytest.raises(TimeoutError):
             await asyncio.to_thread(probe.recv, 4096)
-        assert server._thread.is_alive()
         assert not any(record.levelno >= logging.ERROR for record in caplog.records)
         assert not any(record.exc_info for record in caplog.records)
     finally:
@@ -1453,7 +1453,7 @@ async def test_refused_client_hello_is_dropped_without_an_error(caplog, monkeypa
 @requires_libssl
 async def test_client_hellos_that_keep_failing_become_an_error(caplog, monkeypatch):
     """Dropping is for the odd ClientHello; a listener that never works is reported."""
-    monkeypatch.setattr(server_module, "_current_sender", lambda: None)
+    monkeypatch.setattr(server_module, "_sender_of", lambda _ssl: None)
     monkeypatch.setattr(server_module, "_MAX_LISTEN_FAILURES", 3)
     port = free_udp_port()
     server = DTLSPSKServer(
@@ -1478,10 +1478,35 @@ def test_handshake_cap_is_five_seconds() -> None:
     assert server_module._HANDSHAKE_TIMEOUT == 5.0
 
 
-@requires_dtls_client
+@requires_libssl
 async def test_stalled_handshake_is_given_up_at_the_cap(caplog, monkeypatch):
-    """A client that stops mid-handshake frees the server at the cap, not at read_timeout."""
+    """A client that stops mid-handshake is given up at the cap, not at read_timeout."""
     monkeypatch.setattr(server_module, "_HANDSHAKE_TIMEOUT", 0.4)
+    before = _ssl_objects()
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1",
+        port,
+        psk_callback=psk_callback,
+        frame_callback=lambda _f: None,
+        read_timeout=30.0,
+    )
+    await server.async_start()
+    stalled = await _stalled_client(port)
+    started = time.monotonic()
+    try:
+        assert await _until(lambda: "no valid answer in time" in caplog.text, 3)
+        assert 0.3 < time.monotonic() - started < 1.5
+        assert not any(record.levelno >= logging.ERROR for record in caplog.records)
+        assert _ssl_objects() == before
+    finally:
+        stalled.close()
+        await server.async_stop()
+
+
+@requires_dtls_client
+async def test_stalled_handshake_does_not_delay_another_client(caplog):
+    """Handshakes run side by side: a client that stalls holds nobody else up."""
     got_frame = asyncio.Event()
     port = free_udp_port()
     server = DTLSPSKServer(
@@ -1492,36 +1517,167 @@ async def test_stalled_handshake_is_given_up_at_the_cap(caplog, monkeypatch):
         read_timeout=30.0,
     )
     await server.async_start()
-    stalled = await _stalled_client(port)
+    stalled = await _stalled_client(port)  # holds its handshake open for 5 s
+    proc = _client(port)
     started = time.monotonic()
-    proc = None
     try:
-        # While the stalled handshake is open, nobody else is answered.
-        probe = _raw_socket()
-        probe.settimeout(0.15)
-        try:
-            probe.sendto(_raw_client_hello(b"", 0), ("127.0.0.1", port))
-            with pytest.raises(TimeoutError):
-                await asyncio.to_thread(probe.recv, 4096)
-        finally:
-            probe.close()
-
-        # Then the server gives up on it and serves the next client.
-        deadline = started + 3
-        while "no valid answer in time" not in caplog.text and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
-        assert "no valid answer in time" in caplog.text
-        assert 0.3 < time.monotonic() - started < 1.5
-        assert not any(record.levelno >= logging.ERROR for record in caplog.records)
-
-        proc = _client(port)
         await _send_until(proc, got_frame)
+        assert time.monotonic() - started < 2.0
         assert server.in_session
     finally:
         stalled.close()
-        if proc is not None:
-            _finish(proc)
+        _finish(proc)
         await server.async_stop()
+    # The stalled handshake was dropped when the session started, not reported as failed
+    assert "no valid answer in time" not in caplog.text
+
+
+@requires_libssl
+async def test_two_handshakes_are_open_at_once():
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
+    )
+    await server.async_start()
+    first = await _stalled_client(port)
+    second = await _stalled_client(port)  # answered while the first is still open
+    try:
+        assert server._serving is not None
+        assert len(server._serving.handshakes) == 2
+    finally:
+        first.close()
+        second.close()
+        await server.async_stop()
+
+
+@requires_libssl
+async def test_open_handshakes_are_capped_oldest_given_up(caplog, monkeypatch):
+    monkeypatch.setattr(server_module, "_MAX_HANDSHAKES", 2)
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
+    )
+    await server.async_start()
+    clients = [await _stalled_client(port) for _ in range(3)]
+    try:
+        assert server._serving is not None
+        open_ports = {address[1] for address in server._serving.handshakes}
+        assert open_ports == {sock.getsockname()[1] for sock in clients[1:]}
+        oldest = clients[0].getsockname()[1]
+        assert f"127.0.0.1:{oldest} failed: given up for a newer one (2 open)" in caplog.text
+    finally:
+        for sock in clients:
+            sock.close()
+        await server.async_stop()
+
+
+@requires_dtls_client
+async def test_blocking_psk_callback_does_not_stall_the_loop():
+    """The handshake step that calls psk_callback runs off the event loop."""
+    got_frame = asyncio.Event()
+
+    def slow_lookup(identity: str) -> bytes | None:
+        time.sleep(0.5)
+        return psk_callback(identity)
+
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=slow_lookup, frame_callback=lambda _f: got_frame.set()
+    )
+    await server.async_start()
+    loop = asyncio.get_running_loop()
+    longest = 0.0
+
+    async def watch() -> None:
+        nonlocal longest
+        while True:
+            before = loop.time()
+            await asyncio.sleep(0.01)
+            longest = max(longest, loop.time() - before - 0.01)
+
+    watcher = asyncio.create_task(watch())
+    proc = _client(port)
+    try:
+        await _send_until(proc, got_frame)
+    finally:
+        watcher.cancel()
+        _finish(proc)
+        await server.async_stop()
+    assert longest < 0.2, f"the event loop stalled for {longest:.3f} s"
+
+
+@requires_libssl
+async def test_listener_rate_limit_per_address(monkeypatch):
+    """ClientHellos from one address beyond its share are dropped; others are still answered."""
+    monkeypatch.setattr(server_module, "_LISTEN_RATE_PER_ADDRESS", 3)
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
+    )
+    await server.async_start()
+    noisy, other = _raw_socket(), _raw_socket()
+    noisy.settimeout(0.3)
+    try:
+        for _ in range(10):
+            noisy.sendto(_raw_client_hello(b"", 0), ("127.0.0.1", port))
+        answers = 0
+        with contextlib.suppress(TimeoutError):
+            while True:
+                await asyncio.to_thread(noisy.recv, 4096)
+                answers += 1
+        assert answers == 3
+        await _raw_cookie(other, port)  # another address still has its share
+    finally:
+        noisy.close()
+        other.close()
+        await server.async_stop()
+
+
+@requires_libssl
+async def test_listener_rate_limit_in_all(monkeypatch):
+    monkeypatch.setattr(server_module, "_LISTEN_RATE", 4)
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
+    )
+    await server.async_start()
+    senders = [_raw_socket() for _ in range(6)]
+    try:
+        for sock in senders:
+            sock.settimeout(0.3)
+            sock.sendto(_raw_client_hello(b"", 0), ("127.0.0.1", port))
+        answered = 0
+        for sock in senders:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.to_thread(sock.recv, 4096)
+                answered += 1
+        assert answered == 4
+    finally:
+        for sock in senders:
+            sock.close()
+        await server.async_stop()
+
+
+@requires_libssl
+def test_mtu_and_options_reach_openssl() -> None:
+    """SSL_set_mtu and SSL_set_options are macros or numbers copied by hand: check them."""
+    lib = _openssl.load_libssl()
+    ctx = lib.SSL_CTX_new(lib.DTLS_server_method())
+    try:
+        client = server_module._Client(lib, ctx, None)
+        try:
+            options = lib.SSL_set_options(client.ssl, 0)
+            assert options & _openssl.SSL_OP_NO_QUERY_MTU
+            assert options & _openssl.SSL_OP_NO_RENEGOTIATION
+            # SSL_set_mtu returns the MTU it took, and refuses one below DTLS's minimum
+            assert (
+                lib.SSL_ctrl(client.ssl, _openssl.SSL_CTRL_SET_MTU, 1200, _openssl.ffi.NULL) == 1200
+            )
+            assert lib.SSL_ctrl(client.ssl, _openssl.SSL_CTRL_SET_MTU, 10, _openssl.ffi.NULL) == 0
+        finally:
+            client.end()
+    finally:
+        lib.SSL_CTX_free(ctx)
 
 
 @requires_libssl
@@ -1568,89 +1724,139 @@ async def _serve_one_frame(server: DTLSPSKServer, port: int, frames: list[bytes]
 
 
 @requires_dtls_client
-def test_restart_on_a_new_loop_after_the_server_stopped_itself(caplog) -> None:
-    """The loop is closed without async_stop(), the server notices; a new loop can start it."""
-    port = free_udp_port()
-    frames: list[bytes] = []
-    server = _new_server(port, frames.append)
-
-    asyncio.run(server.async_start())  # the loop is closed with the server running
-    thread = server._thread
-    proc = _client(port)
-    try:
-        deadline = time.monotonic() + 5
-        while thread.is_alive() and time.monotonic() < deadline:
-            proc.stdin.write(_FRAME)
-            proc.stdin.flush()
-            time.sleep(0.05)
-    finally:
-        _finish(proc)
-    assert not thread.is_alive()
-    assert "event loop was closed" in caplog.text
-
-    asyncio.run(_serve_one_frame(server, port, frames))
-    assert frames
-    assert frames[0] == _FRAME
-    assert server._thread is not thread
-    assert not server._thread.is_alive()
-
-
-@requires_dtls_client
-def test_restart_on_a_new_loop_while_the_old_run_is_still_listening() -> None:
-    """Nothing has told the server its loop is gone yet: starting again still rebinds it."""
+def test_restart_on_a_new_loop_after_the_old_one_was_closed() -> None:
+    """The loop is closed without async_stop(); a new loop can start the server again."""
     port = free_udp_port()
     frames: list[bytes] = []
     server = _new_server(port, frames.append)
 
     asyncio.run(server.async_start())
-    thread = server._thread
-    assert thread.is_alive()
-
-    asyncio.run(_serve_one_frame(server, port, frames))
+    old = server._serving
+    # The transport of the closed loop: see the test above
+    with pytest.warns(ResourceWarning, match="unclosed transport"):
+        asyncio.run(_serve_one_frame(server, port, frames))
     assert frames
-    assert not thread.is_alive()
-    assert server._thread is not thread
+    assert _whole_frames(frames[0])
+    assert old is not None and old.closed
+    assert _port_is_free(port)
+
+
+@requires_dtls_client
+def test_start_on_a_loop_in_another_thread_moves_the_server_here() -> None:
+    """The first loop still runs: it closes its own transport, so nothing is left behind."""
+    port = free_udp_port()
+    frames: list[bytes] = []
+    server = _new_server(port, frames.append)
+
+    first_loop = asyncio.new_event_loop()
+    runner = threading.Thread(target=first_loop.run_forever, daemon=True)
+    runner.start()
+    try:
+        asyncio.run_coroutine_threadsafe(server.async_start(), first_loop).result(5)
+        old = server._serving
+        asyncio.run(_serve_one_frame(server, port, frames))
+        assert frames
+        assert old is not None and old.closed
+        assert server._serving is None
+        assert _port_is_free(port)
+    finally:
+        first_loop.call_soon_threadsafe(first_loop.stop)
+        runner.join(5)
+        first_loop.close()
+    gc.collect()  # no warning: filterwarnings = error would fail the test
+
+
+@requires_libssl
+def test_stop_from_another_thread_waits_for_the_running_loop(caplog, monkeypatch) -> None:
+    """A loop in another thread that does not let go in time: a warning, then it does."""
+    monkeypatch.setattr(server_module, "_STOP_WAIT", 0.2)
+    port = free_udp_port()
+    server = _new_server(port, lambda _f: None)
+    first_loop = asyncio.new_event_loop()
+    runner = threading.Thread(target=first_loop.run_forever, daemon=True)
+    runner.start()
+    try:
+        asyncio.run_coroutine_threadsafe(server.async_start(), first_loop).result(5)
+        held = threading.Event()
+        first_loop.call_soon_threadsafe(lambda: held.wait(1.0))  # the loop is busy for 1 s
+        asyncio.run(server.async_stop())
+        assert "did not let go of it in time" in caplog.text
+        assert not _port_is_free(port)
+        held.set()
+        deadline = time.monotonic() + 3
+        while not _port_is_free(port) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert _port_is_free(port)
+    finally:
+        first_loop.call_soon_threadsafe(first_loop.stop)
+        runner.join(5)
+        first_loop.close()
 
 
 @requires_libssl
 async def test_start_while_running_on_the_same_loop_is_still_a_no_op():
     server = _new_server(free_udp_port(), lambda _f: None)
     await server.async_start()
-    run, thread = server._run, server._thread
+    serving = server._serving
     await server.async_start()
-    assert server._run is run
-    assert server._thread is thread
+    assert server._serving is serving
     await server.async_stop()
 
 
 # --- an error that does not go away must not spin ----------------------------
 
 
-@requires_libssl
-async def test_serve_loop_backs_off_after_repeated_failures(caplog):
-    calls: list[float] = []
-    server = DTLSPSKServer(
-        "127.0.0.1", free_udp_port(), psk_callback=psk_callback, frame_callback=lambda _f: None
-    )
+class _Hellos:
+    """A socket sending a ClientHello to the port every few milliseconds."""
 
-    def always_failing(_run) -> None:
+    def __init__(self, port: int, interval: float = 0.01) -> None:
+        self._port = port
+        self._interval = interval
+        self._halt = threading.Event()
+        self._sock = _raw_socket()
+        self._thread = threading.Thread(target=self._send, daemon=True)
+
+    def _send(self) -> None:
+        while not self._halt.is_set():
+            with contextlib.suppress(OSError):
+                self._sock.sendto(_raw_client_hello(b"", 0), ("127.0.0.1", self._port))
+            time.sleep(self._interval)
+
+    def __enter__(self) -> _Hellos:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._halt.set()
+        self._thread.join(5)
+        self._sock.close()
+
+
+@requires_libssl
+async def test_unexpected_errors_back_off(caplog, monkeypatch):
+    calls: list[float] = []
+
+    def always_failing(_serving, _data, _addr) -> None:
         calls.append(time.monotonic())
         raise RuntimeError("it is broken")
 
-    server._accept_and_stream = always_failing
+    monkeypatch.setattr(server_module._Serving, "_listen", always_failing)
+    port = free_udp_port()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
+    )
     await server.async_start()
-    thread = server._thread
-    await asyncio.sleep(1.0)
-    count = len(calls)
+    with _Hellos(port):
+        await asyncio.sleep(1.0)
+        count = len(calls)
+        started = time.monotonic()
+        await server.async_stop()  # also during a wait between two tries
+        assert time.monotonic() - started < 0.5
+    assert _port_is_free(port)
 
-    started = time.monotonic()
-    await server.async_stop()  # also during a wait between two tries
-    assert time.monotonic() - started < 0.5
-    assert not thread.is_alive()
-
-    # Tries at about 0, 0.1, 0.3 and 0.7 s: a handful, not thousands.
+    # Tries at about 0, 0.1, 0.3 and 0.7 s: a handful, not hundreds.
     assert 2 <= count <= 6, count
-    gaps = [later - earlier for earlier, later in itertools.pairwise(calls)]
+    gaps = [later - earlier for earlier, later in itertools.pairwise(calls[:count])]
     assert gaps == sorted(gaps), "the wait between tries should grow"
     errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
     assert len(errors) == count
@@ -1658,23 +1864,31 @@ async def test_serve_loop_backs_off_after_repeated_failures(caplog):
 
 
 @requires_dtls_client
-async def test_serve_loop_recovers_after_failures(caplog):
+async def test_server_recovers_after_unexpected_errors(caplog, monkeypatch):
+    real = server_module._Serving._listen
+    failures = iter([RuntimeError("first"), RuntimeError("second")])
+
+    def failing_twice(serving, data, addr) -> None:
+        error = next(failures, None)
+        if error is not None:
+            raise error
+        real(serving, data, addr)
+
+    monkeypatch.setattr(server_module._Serving, "_listen", failing_twice)
     got_frame = asyncio.Event()
     port = free_udp_port()
     server = DTLSPSKServer(
         "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: got_frame.set()
     )
-    real = server._accept_and_stream
-    failures = iter([RuntimeError("first"), RuntimeError("second")])
-
-    def failing_twice(run) -> None:
-        error = next(failures, None)
-        if error is not None:
-            raise error
-        real(run)
-
-    server._accept_and_stream = failing_twice
     await server.async_start()
+    probe = _raw_socket()
+    try:
+        for _ in range(2):  # two failures in a row, then it works again
+            probe.sendto(_raw_client_hello(b"", 0), ("127.0.0.1", port))
+            await asyncio.sleep(0.4)
+    finally:
+        probe.close()
+    assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 2
     proc = _client(port)
     try:
         await _send_until(proc, got_frame)
@@ -1795,8 +2009,9 @@ def _flood_process(port: int, payload: bytes, seconds: float) -> subprocess.Pope
 
 
 @requires_libssl
-async def test_empty_datagrams_do_not_stop_the_listener(caplog):
+async def test_empty_datagrams_do_not_stop_the_listener(caplog, monkeypatch):
     """Bursts of empty datagrams: every ClientHello is still answered, and nothing is logged."""
+    monkeypatch.setattr(server_module, "_LISTEN_RATE_PER_ADDRESS", 100)  # one client, 12 hellos
     port = free_udp_port()
     server = DTLSPSKServer(
         "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
@@ -1812,7 +2027,6 @@ async def test_empty_datagrams_do_not_stop_the_listener(caplog):
             client.sendto(_raw_client_hello(b"", 0), ("127.0.0.1", port))
             reply = await asyncio.to_thread(client.recv, 4096)
             assert _handshake_type(reply) == 3
-        assert server._thread.is_alive()
         after_start = [r for r in caplog.records if "server started" not in r.getMessage()]
         assert after_start == [], [r.getMessage() for r in after_start]
     finally:
@@ -1920,7 +2134,6 @@ async def test_stop_works_under_a_flood_while_listening(payload, caplog):
         "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
     )
     await server.async_start()
-    thread = server._thread
     flood = _flood_process(port, payload, 3.0)
     try:
         await asyncio.sleep(1.0)  # the interpreter starts, then the flood is at full rate
@@ -1928,9 +2141,8 @@ async def test_stop_works_under_a_flood_while_listening(payload, caplog):
         started = time.monotonic()
         await server.async_stop()
         assert time.monotonic() - started < 0.5
-        assert not thread.is_alive()
-        assert "did not exit in time" not in caplog.text
         assert _port_is_free(port)
+        assert _warnings_and_errors(caplog) == [], caplog.text
     finally:
         flood.kill()
         flood.wait(5)
@@ -1941,87 +2153,61 @@ async def test_stop_works_under_a_flood_while_listening(payload, caplog):
 
 @requires_libssl
 async def test_stop_during_a_restart_leaves_the_server_stopped():
-    """async_stop() arriving while async_start() ends a leftover run is not undone by it."""
+    """async_stop() arriving while async_start() ends a leftover serving is not undone by it."""
     port = free_udp_port()
-    server = _new_server(port, lambda _f: None)
-    await server.async_start()
-    first_thread = server._thread
+    server = await _started_on_a_closed_loop(port)
+    first = server._serving
+    reached, release = _hold_first_end(server)
 
-    # As after an event loop closed without async_stop(): the next start restarts.
-    gone = asyncio.new_event_loop()
-    gone.close()
-    server._loop = gone
-
-    # Hold the restart at the point where it waits for the old run to end.
-    reached, release = asyncio.Event(), asyncio.Event()
-    real_end_run = server._end_run
-    held = False
-
-    async def end_run_held_once(run, thread) -> None:
-        nonlocal held
-        if not held:
-            held = True
-            run.stop.set()  # as the real one does first; then it waits for the thread
-            run.wake()
-            reached.set()
-            await release.wait()
-        await real_end_run(run, thread)
-
-    server._end_run = end_run_held_once
     starting = asyncio.create_task(server.async_start())
     await asyncio.wait_for(reached.wait(), 2)
-
-    await server.async_stop()  # finds no run of its own to stop
+    await server.async_stop()  # finds nothing of its own to stop
     release.set()
     await asyncio.wait_for(starting, 5)
 
-    assert server._run is None, "async_start() started a server after async_stop()"
-    assert not first_thread.is_alive()
-    assert server._thread is first_thread  # no new thread
+    assert server._serving is None, "async_start() started a server after async_stop()"
+    assert first is not None and first.closed
     assert _port_is_free(port)
 
 
-def _server_threads() -> list[threading.Thread]:
-    return [t for t in threading.enumerate() if t.name == "dtls-psk-server"]
-
-
-async def _hold_first_end_run(server: DTLSPSKServer) -> tuple[asyncio.Event, asyncio.Event]:
-    """Make the next _end_run() signal its run, then wait until released."""
+def _hold_first_end(server: DTLSPSKServer) -> tuple[asyncio.Event, asyncio.Event]:
+    """Make the next ending of a serving wait until released before it closes anything."""
     reached, release = asyncio.Event(), asyncio.Event()
-    real_end_run = server._end_run
+    real_close = server._close
     held = False
 
-    async def end_run_held_once(run, thread) -> None:
+    async def close_held_once(serving) -> None:
         nonlocal held
         if not held:
             held = True
-            if run is not None:
-                run.stop.set()  # as the real one does first; then it waits for the thread
-                run.wake()
             reached.set()
             await release.wait()
-        await real_end_run(run, thread)
+        await real_close(serving)
 
-    server._end_run = end_run_held_once
+    server._close = close_held_once
     return reached, release
 
 
 async def _started_on_a_closed_loop(port: int) -> DTLSPSKServer:
-    """A running server whose event loop is gone, so that the next start restarts it."""
+    """A running server that looks as if its event loop were gone: the next start restarts it.
+
+    Only the serving's idea of its loop is replaced; the transport stays on
+    the running loop, so closing it leaves nothing behind.
+    """
     server = _new_server(port, lambda _f: None)
     await server.async_start()
     gone = asyncio.new_event_loop()
     gone.close()
-    server._loop = gone
+    assert server._serving is not None
+    server._serving.loop = gone
     return server
 
 
 @requires_libssl
 async def test_second_start_during_a_restart_starts_the_server_once():
     port = free_udp_port()
-    before = len(_server_threads())
     server = await _started_on_a_closed_loop(port)
-    reached, release = await _hold_first_end_run(server)
+    reached, release = _hold_first_end(server)
 
     first = asyncio.create_task(server.async_start())
     await asyncio.wait_for(reached.wait(), 2)
@@ -2030,10 +2216,8 @@ async def test_second_start_during_a_restart_starts_the_server_once():
     release.set()
     await asyncio.wait_for(asyncio.gather(first, second), 5)
 
-    assert server._run is not None
-    assert server._thread.is_alive()
-    assert server._loop is asyncio.get_running_loop()
-    assert len(_server_threads()) == before + 1
+    assert server._serving is not None
+    assert server._serving.loop is asyncio.get_running_loop()
     await server.async_stop()
     assert _port_is_free(port)
 
@@ -2042,9 +2226,8 @@ async def test_second_start_during_a_restart_starts_the_server_once():
 async def test_start_stop_start_ends_up_running():
     """The last call decides: a start made after a stop, during a restart, is not lost."""
     port = free_udp_port()
-    before = len(_server_threads())
     server = await _started_on_a_closed_loop(port)
-    reached, release = await _hold_first_end_run(server)
+    reached, release = _hold_first_end(server)
 
     first = asyncio.create_task(server.async_start())
     await asyncio.wait_for(reached.wait(), 2)
@@ -2055,9 +2238,8 @@ async def test_start_stop_start_ends_up_running():
     release.set()
     await asyncio.wait_for(asyncio.gather(first, stopping, last), 5)
 
-    assert server._run is not None, "the last call was async_start(), yet nothing runs"
-    assert server._thread.is_alive()
-    assert len(_server_threads()) == before + 1
+    assert server._serving is not None, "the last call was async_start(), yet nothing runs"
+    assert not _port_is_free(port)
     await server.async_stop()
     assert _port_is_free(port)
 
@@ -2065,9 +2247,8 @@ async def test_start_stop_start_ends_up_running():
 @requires_libssl
 async def test_start_stop_start_stop_ends_up_stopped():
     port = free_udp_port()
-    before = len(_server_threads())
     server = await _started_on_a_closed_loop(port)
-    reached, release = await _hold_first_end_run(server)
+    reached, release = _hold_first_end(server)
 
     first = asyncio.create_task(server.async_start())
     await asyncio.wait_for(reached.wait(), 2)
@@ -2080,8 +2261,7 @@ async def test_start_stop_start_stop_ends_up_stopped():
     release.set()
     await asyncio.wait_for(asyncio.gather(first, *calls), 5)
 
-    assert server._run is None
-    assert len(_server_threads()) == before
+    assert server._serving is None
     assert _port_is_free(port)
 
 
@@ -2090,7 +2270,7 @@ async def test_bind_failure_reaches_the_start_that_decides():
     """When starts overlap, the one that ends up binding is the one that gets the error."""
     port = free_udp_port()
     server = await _started_on_a_closed_loop(port)
-    reached, release = await _hold_first_end_run(server)
+    reached, release = _hold_first_end(server)
 
     def no_bind() -> socket.socket:
         raise OSError(errno.EADDRINUSE, "Address already in use")
@@ -2105,129 +2285,63 @@ async def test_bind_failure_reaches_the_start_that_decides():
 
     assert results[0] is None  # gave way to the later call
     assert isinstance(results[1], OSError)
-    assert server._run is None
+    assert server._serving is None
     await server.async_stop()
 
 
 @requires_libssl
 async def test_stop_and_start_together_restart_the_server():
-    """A start issued while a stop still waits for the thread waits too, then binds."""
     port = free_udp_port()
-    before = len(_server_threads())
     server = _new_server(port, lambda _f: None)
     for _ in range(20):
         await server.async_start()
-        old_thread = server._thread
+        old = server._serving
         await asyncio.gather(server.async_stop(), server.async_start())
-        assert server._run is not None
-        assert server._thread is not old_thread
-        assert server._thread.is_alive()
-        assert not old_thread.is_alive()
+        assert server._serving is not None
+        assert server._serving is not old
+        assert old is not None and old.closed
         await server.async_stop()
-    assert len(_server_threads()) == before
     assert _port_is_free(port)
 
 
 @requires_libssl
 async def test_start_and_stop_together_leave_the_server_stopped():
     port = free_udp_port()
-    before = len(_server_threads())
     server = _new_server(port, lambda _f: None)
     for _ in range(5):
         await asyncio.gather(server.async_start(), server.async_stop())  # from stopped
-        assert server._run is None
+        assert server._serving is None
+        assert _port_is_free(port)
         await server.async_start()
         await asyncio.gather(server.async_start(), server.async_stop())  # from running
-        assert server._run is None
-    assert len(_server_threads()) == before
-    assert _port_is_free(port)
-
-
-@requires_dtls_client
-def test_start_on_another_loop_moves_the_server_there() -> None:
-    """The first loop is still open, just not this one: callbacks must come to the new loop."""
-    port = free_udp_port()
-    frames: list[bytes] = []
-    server = _new_server(port, frames.append)
-
-    first_loop = asyncio.new_event_loop()
-    try:
-        first_loop.run_until_complete(server.async_start())
-        thread = server._thread
-        assert thread.is_alive()
-
-        asyncio.run(_serve_one_frame(server, port, frames))  # waits for a frame on its own loop
-        assert frames
-        assert not thread.is_alive()
-        assert server._thread is not thread
-    finally:
-        first_loop.close()
+        assert server._serving is None
+        assert _port_is_free(port)
 
 
 def test_stop_wait_is_a_constant() -> None:
-    """How long async_stop() waits does not depend on poll_interval."""
+    """How long a stop waits for another thread's loop does not depend on poll_interval."""
     assert server_module._STOP_WAIT == 5.0
-
-
-@requires_dtls_client
-@pytest.mark.parametrize("poll_interval", [0.01, 1.0, 1000])
-async def test_stop_gives_up_after_the_same_wait_whatever_the_hint(
-    poll_interval, caplog, monkeypatch
-):
-    monkeypatch.setattr(server_module, "_STOP_WAIT", 0.3)
-    entered, release = threading.Event(), threading.Event()
-
-    def slow_lookup(identity: str) -> bytes | None:
-        entered.set()
-        release.wait(10)
-        return psk_callback(identity)
-
-    port = free_udp_port()
-    server = DTLSPSKServer(
-        "127.0.0.1",
-        port,
-        psk_callback=slow_lookup,
-        frame_callback=lambda _f: None,
-        poll_interval=poll_interval,
-    )
-    await server.async_start()
-    thread = server._thread
-    proc = _client(port)
-    try:
-        assert await asyncio.to_thread(entered.wait, 5)
-        started = time.monotonic()
-        await server.async_stop()
-        assert 0.25 < time.monotonic() - started < 0.8
-        assert "did not exit in time" in caplog.text
-    finally:
-        release.set()
-        await asyncio.to_thread(thread.join, 5)
-        _finish(proc)
-    assert not thread.is_alive()
 
 
 # --- a ClientHello that cannot be answered is not the listener's fault -------
 
 
-def _receive_as_if_from(server: DTLSPSKServer, marker: bytes, sender: bytes) -> None:
+def _receive_as_if_from(monkeypatch, marker: bytes, sender: tuple[str, int]) -> None:
     """Make datagrams that contain ``marker`` look as if ``sender`` had sent them."""
-    real_receive = server._receive
+    real_received = server_module._Serving.received
 
-    def receive(run):
-        received = real_receive(run)
-        if received is not None and marker in received[0]:
-            return received[0], sender
-        return received
+    def received(serving, data, addr):
+        real_received(serving, data, sender if marker in data else addr)
 
-    server._receive = receive
+    monkeypatch.setattr(server_module._Serving, "received", received)
 
 
 @requires_libssl
 @pytest.mark.parametrize(
     "claimed_sender",
     [
-        socket.inet_aton("255.255.255.255") + struct.pack("!H", 9),  # sending there is refused
-        socket.inet_aton("127.0.0.1") + struct.pack("!H", 0),  # port 0: nowhere to answer
+        ("255.255.255.255", 9),  # sending there is refused
+        ("127.0.0.1", 0),  # port 0: nowhere to answer
     ],
     ids=["broadcast", "port-0"],
 )
@@ -2242,7 +2356,7 @@ async def test_unanswerable_client_hellos_do_not_stop_the_listener(
     )
     marked = bytearray(_raw_client_hello(b"", 0))
     marked[30:34] = b"MARK"  # inside the random
-    _receive_as_if_from(server, b"MARK", claimed_sender)
+    _receive_as_if_from(monkeypatch, b"MARK", claimed_sender)
     await server.async_start()
     stranger, client = _raw_socket(), _raw_socket()
     client.settimeout(1)
@@ -2266,13 +2380,18 @@ async def test_unanswerable_client_hellos_do_not_stop_the_listener(
 # --- a socket that cannot be read ---------------------------------------------
 
 
-def _break_recvfrom(monkeypatch, server: DTLSPSKServer, calls: list[float]) -> None:
-    """Make every recvfrom() on the server's socket fail, as a broken socket would."""
-    broken = server._run.sock
+def _break_recvfrom(monkeypatch, port: int, calls: list[float]) -> None:
+    """Make every recvfrom() on a socket bound to ``port`` fail, as a broken socket would."""
     real_recvfrom = socket.socket.recvfrom
 
+    def bound_port(sock) -> int | None:
+        try:
+            return sock.getsockname()[1]
+        except OSError:  # closed
+            return None
+
     def recvfrom(sock, *args):
-        if sock is broken:
+        if bound_port(sock) == port:
             calls.append(time.monotonic())
             raise OSError(errno.EIO, "Input/output error")
         return real_recvfrom(sock, *args)
@@ -2282,28 +2401,53 @@ def _break_recvfrom(monkeypatch, server: DTLSPSKServer, calls: list[float]) -> N
 
 @requires_libssl
 async def test_receive_error_while_listening_backs_off(caplog, monkeypatch):
-    """The datagram stays queued and the socket readable: retrying at once would spin."""
+    """The datagram stays queued and the socket readable: reading on at once would spin.
+
+    The server gives up the socket and binds again after a wait that grows.
+    """
     calls: list[float] = []
     port = free_udp_port()
     server = DTLSPSKServer(
         "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: None
     )
     await server.async_start()
-    thread = server._thread
-    _break_recvfrom(monkeypatch, server, calls)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
-        sender.sendto(_raw_client_hello(b"", 0), ("127.0.0.1", port))
-    await asyncio.sleep(1.0)
-    count = len(calls)
-
-    started = time.monotonic()
-    await server.async_stop()
-    assert time.monotonic() - started < 0.5
-    assert not thread.is_alive()
+    _break_recvfrom(monkeypatch, port, calls)
+    with _Hellos(port):
+        await asyncio.sleep(1.0)
+        count = len(calls)
+        started = time.monotonic()
+        await server.async_stop()
+        assert time.monotonic() - started < 0.5
+    assert _port_is_free(port)
     assert 2 <= count <= 6, count  # at about 0, 0.1, 0.3 and 0.7 s
     errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
     assert len(errors) == count
     assert "Input/output error" in caplog.text
+
+
+@requires_dtls_client
+async def test_server_listens_again_after_the_socket_failed(caplog, monkeypatch):
+    calls: list[float] = []
+    port = free_udp_port()
+    got_frame = asyncio.Event()
+    server = DTLSPSKServer(
+        "127.0.0.1", port, psk_callback=psk_callback, frame_callback=lambda _f: got_frame.set()
+    )
+    await server.async_start()
+    with monkeypatch.context() as patch:
+        _break_recvfrom(patch, port, calls)
+        with _Hellos(port):
+            assert await _until(lambda: len(calls) >= 2, 3)
+    # Bound again after the last failure: that is the last thing logged
+    assert await _until(lambda: "listening again" in caplog.records[-1].getMessage(), 6)
+    proc = _client(port)
+    try:
+        await _send_until(proc, got_frame)
+        assert server.in_session
+    finally:
+        _finish(proc)
+        await server.async_stop()
+    assert _port_is_free(port)
 
 
 @requires_dtls_client
@@ -2329,7 +2473,7 @@ async def test_receive_error_in_a_session_ends_it_as_an_error(caplog, monkeypatc
     try:
         await _send_until(proc, got_frame)
         calls: list[float] = []
-        _break_recvfrom(monkeypatch, server, calls)
+        _break_recvfrom(monkeypatch, port, calls)
         proc.stdin.write(_FRAME)
         proc.stdin.flush()
         await asyncio.wait_for(ended.wait(), 2)
@@ -2342,7 +2486,7 @@ async def test_receive_error_in_a_session_ends_it_as_an_error(caplog, monkeypatc
 
 
 @requires_dtls_client
-async def test_memory_bio_is_freed_when_the_datagram_bio_cannot_be_made():
+async def test_read_bio_is_freed_when_the_write_bio_cannot_be_made(caplog):
     """The SSL frees its BIOs, but only once it has been given them."""
     got_frame = asyncio.Event()
     port = free_udp_port()
@@ -2352,37 +2496,37 @@ async def test_memory_bio_is_freed_when_the_datagram_bio_cannot_be_made():
     real = server._lib
     made: list[object] = []
     freed: list[object] = []
-    failures = [True]  # the first datagram BIO cannot be made
+    calls = 0
 
     class Lib:
         def __getattr__(self, name: str):
             return getattr(real, name)
 
         def BIO_new(self, method):  # noqa: N802 - the C function's name
+            nonlocal calls
+            calls += 1
+            if calls == 2:  # the first write BIO cannot be made
+                return _openssl.ffi.NULL
             bio = real.BIO_new(method)
             made.append(bio)
             return bio
-
-        def BIO_new_dgram(self, fd, close_flag):  # noqa: N802
-            if failures:
-                failures.pop()
-                return _openssl.ffi.NULL
-            return real.BIO_new_dgram(fd, close_flag)
 
         def BIO_free(self, bio) -> int:  # noqa: N802
             freed.append(bio)
             return real.BIO_free(bio)
 
     server._lib = Lib()
+    before = _ssl_objects()
     await server.async_start()
     proc = _client(port)
     try:
-        await _send_until(proc, got_frame)  # the serve loop tried again and works
-        assert len(made) == 2
-        assert freed == [made[0]], "the memory BIO of the failed attempt was not freed"
+        await _send_until(proc, got_frame)  # s_client sent its ClientHello again, and got in
+        assert freed == [made[0]], "the read BIO of the failed attempt was not freed"
+        assert "BIO_new failed" in caplog.text
     finally:
         _finish(proc)
         await server.async_stop()
+    assert _ssl_objects() == before
 
 
 # --- one datagram is one datagram, however long --------------------------------
@@ -2503,7 +2647,7 @@ async def test_empty_application_record_does_not_end_the_session():
         await asyncio.sleep(0.1)
         assert reported.count(0) == 3
         assert frames, "the frame that came with the empty records was lost"
-        assert all(frame == _FRAME for frame in frames)
+        assert all(_whole_frames(frame) for frame in frames)
         assert server.in_session
         assert ends == []
     finally:

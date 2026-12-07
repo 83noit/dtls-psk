@@ -60,20 +60,22 @@ _CDEF = """
     void SSL_free(SSL *ssl);
     int SSL_get_error(const SSL *ssl, int ret);
 
-    /* BIO: a memory BIO to read from, a datagram BIO on the socket to write to */
+    uint64_t SSL_set_options(SSL *s, uint64_t op);
+
+    /* BIO: two memory BIOs per SSL, one it reads from, one it writes to */
     const BIO_METHOD *BIO_s_mem(void);
     BIO *BIO_new(const BIO_METHOD *type);
     int BIO_free(BIO *a);
     int BIO_write(BIO *b, const void *data, int dlen);
-    BIO *BIO_new_dgram(int fd, int close_flag);
+    int BIO_read(BIO *b, void *data, int dlen);
+    size_t BIO_ctrl_pending(BIO *b);
     long BIO_ctrl(BIO *bp, int cmd, long larg, void *parg);
     void SSL_set_bio(SSL *ssl, BIO *rbio, BIO *wbio);
 
-    /* BIO_ADDR: where the datagram BIO sends, and for DTLSv1_listen */
+    /* BIO_ADDR: DTLSv1_listen needs one to write into, and learns nothing
+       from a memory BIO; the client's address comes from the socket */
     BIO_ADDR *BIO_ADDR_new(void);
     void BIO_ADDR_free(BIO_ADDR *addr);
-    int BIO_ADDR_rawmake(BIO_ADDR *ap, int family, const void *where,
-                         size_t wherelen, unsigned short port);
 
     /* DTLS */
     int DTLSv1_listen(SSL *ssl, BIO_ADDR *client_addr);
@@ -84,10 +86,8 @@ _CDEF = """
 
     /* SSL_ERROR_* are macros, defined as Python constants below */
 
-    /* BIO_NOCLOSE is a macro (0x00), not available as a runtime symbol */
-
-    /* BIO_dgram_set_peer, BIO_reset and BIO_set_mem_eof_return are macros
-       over BIO_ctrl; DTLSv1_handle_timeout is a macro over SSL_ctrl */
+    /* BIO_reset and BIO_set_mem_eof_return are macros over BIO_ctrl;
+       DTLSv1_handle_timeout and SSL_set_mtu are macros over SSL_ctrl */
 """
 ffi.cdef(_CDEF)
 
@@ -173,11 +173,12 @@ def load_libssl() -> Any:
 # them against the library: each is copied from the OpenSSL header named
 # beside it (compared with the 3.5 and 3.6 headers; these numbers are part of
 # OpenSSL's binary interface and do not change within a major version).
-BIO_NOCLOSE = 0x00  # openssl/bio.h
 BIO_CTRL_RESET = 1  # openssl/bio.h; BIO_reset()
-BIO_CTRL_DGRAM_SET_PEER = 44  # openssl/bio.h; BIO_dgram_set_peer()
 BIO_C_SET_BUF_MEM_EOF_RETURN = 130  # openssl/bio.h; BIO_set_mem_eof_return()
 DTLS_CTRL_HANDLE_TIMEOUT = 74  # openssl/ssl.h; DTLSv1_handle_timeout()
+SSL_CTRL_SET_MTU = 17  # openssl/ssl.h; SSL_set_mtu()
+SSL_OP_NO_QUERY_MTU = 1 << 12  # openssl/ssl.h; SSL_OP_BIT(12)
+SSL_OP_NO_RENEGOTIATION = 1 << 30  # openssl/ssl.h; SSL_OP_BIT(30)
 SSL_ERROR_NONE = 0  # openssl/ssl.h, as are the SSL_ERROR_* below
 SSL_ERROR_SSL = 1
 SSL_ERROR_WANT_READ = 2

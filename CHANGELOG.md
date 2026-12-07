@@ -7,6 +7,33 @@ the API or change defaults; a patch release only fixes bugs.
 
 ## [Unreleased]
 
+The server no longer has a thread of its own: it runs on the event loop that started it, with
+an asyncio datagram endpoint feeding OpenSSL through memory BIOs. The interface is unchanged.
+
+### Changed
+
+- Several handshakes can be open at once (8 at most; the oldest is given up for a ninth).
+  Before, a client that passed the cookie exchange held the server alone until its handshake
+  completed or was given up, up to 5 seconds. Sessions are still served one at a time: the
+  first handshake to complete gets the session, and the others are dropped.
+- `psk_callback` runs in the event loop's default executor, during a handshake step. A slow
+  one delays its own client only; before, it held the whole server.
+- `async_stop()` releases the port before it returns, even while a `psk_callback` has not
+  returned. Before, it gave up after 5 seconds with a warning and the port still held.
+- An event loop closed without `async_stop()` leaves the server inert: it holds the port until
+  `async_stop()` or `async_start()` is called from a running loop, and asyncio then warns
+  (`ResourceWarning`) that the old loop's transport was never closed. Before, the server
+  logged a warning and stopped by itself at the next datagram.
+- A flood of datagrams takes time on the application's event loop instead of a thread of the
+  library's own.
+- ClientHellos from new addresses are answered 200 times a second at most, and 10 times a
+  second from any one address; the rest are dropped.
+- OpenSSL is told the path takes 1200-byte datagrams. A memory BIO cannot say, and OpenSSL
+  3.0 would otherwise split its last handshake flight.
+- A socket that cannot be read is given up and the port bound again, after a wait that grows
+  with each failure in a row. Before, the server kept the socket and retried.
+- `poll_interval` is now ignored. It remains accepted, as a hint.
+
 ## [0.1.1] - 2026-12-06
 
 Fixes for weaknesses found while reviewing 0.1.0. The interface is unchanged.
